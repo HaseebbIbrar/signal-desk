@@ -119,8 +119,12 @@ test('nav badges: Calls = due call + manual tasks; Inbox = unread conversations 
     ok($n > $from, 'first count reads the lemlist inbox');
     eq(2, $d->unread()['badge']);
     eq($n, count($mock->calls), 'cached for 2 minutes: no lemlist request');
-    // a new unread reply arrives (webhook): counted again at once
+    // lemlist flags a conversation unread without a new reply (a background event): not counted
     $mock->inbox['ctc_it05']['users'][0]['read'] = false;
+    @unlink($dir . '/' . CallDesk::UNREAD_FILE);
+    eq(2, $d->unread()['badge'], 'no new reply: not new');
+    // a new unread reply arrives (webhook): counted again at once
+    $mock->inbox['ctc_it05']['thread'][] = ['_id' => 'act_nav_reply', 'type' => 'emailsReplied', 'createdAt' => '2026-11-12T16:00:00.000Z', 'message' => '<p>One more thing</p>'];
     $cfg = ['LEMLIST_BACKEND' => 'mock', 'LEMLIST_WEBHOOK_SECRET' => T_LEM_SECRET];
     \SignalDesk\LemlistWebhook::handle($cfg, 'POST', json_encode(['_id' => 'act_nav_reply', 'type' => 'emailsReplied', 'secret' => T_LEM_SECRET, 'contactId' => 'ctc_it05']), $store, fn () => T_CALL_NOW + 30);
     eq(3, $d->unread()['badge'], 'a reply webhook makes it count again at once');

@@ -1154,6 +1154,10 @@ final class CallDesk
     }
 
     public const FILTERS = ['all', 'unread', 'Interested', 'Meeting', 'Not interested', 'Out of office'];
+    /** The filter row at the top: all replies, the ones where the reply is newer than our last message, replies of the last 7 days. */
+    public const VIEWS = ['all', 'yourTurn', 'recent7'];
+    /** contact id => the newest reply time already seen (lemlist said read, or opened here): a conversation is new only when a NEWER reply arrives. */
+    public const REPLY_SEEN = 'inbox-reply-seen.json';
     public const PAGE_SIZE = 25;
     public const THREAD_PAGE = 10;
     /** Threads read per list load to find a conversation's campaign (from its activities); the cron reads more. */
@@ -1164,7 +1168,7 @@ final class CallDesk
     /** @var array|null all conversations of this request (GET /inbox, every page) */
     private ?array $convs = null;
 
-    /** Every conversation of the sender's lemlist inbox (myConversations), lemlist's order: latest activity first. */
+    /** Every conversation of the sender's lemlist inbox (myConversations), as lemlist returns them (inbox() sorts by reply date). */
     private function conversations(): array
     {
         if ($this->convs !== null) return $this->convs;
@@ -1176,7 +1180,6 @@ final class CallDesk
             array_push($rows, ...(is_array($data) ? array_filter($data, 'is_array') : []));
             if (count($data) < 50 || $page >= (int) ($r['pagination']['totalPages'] ?? $page)) break;
         }
-        usort($rows, fn ($a, $b) => self::ts($b['lastActivityAt'] ?? null) <=> self::ts($a['lastActivityAt'] ?? null)); // stable: lemlist's order on ties
         return $this->convs = $rows;
     }
 
@@ -1249,22 +1252,32 @@ final class CallDesk
     }
 
     /**
-     * The lemlist inbox as lemlist shows it: every conversation (myConversations, any campaign status, sent-only ones too), latest activity
-     * first, $per at a time ("Load more"). Each row: name, company, campaign (+ status when not running), the last message's preview
-     * (whoever wrote it; "You:" when ours), channel, unread, labels. Filters: all, unread, our 4 labels; search by name, email or company.
+     * The lemlist inbox, contacts who replied only (lastRepliedAt set), newest REPLY first (never lastActivityAt: lemlist moves that on
+     * background events), $per at a time ("Load more"). Each row: name, company, campaign (+ status when not running), the last message's
+     * preview (whoever wrote it; "You:" when ours), the reply date + channel, our last sent date, "Your turn", unread, labels.
+     * Views: all replies, your turn, replied in the last 7 days. Filters: all, unread, our 4 labels; search by name, email or company.
+     * Unread = a NEW reply: newer than our last message and than the last reply already seen (or a "Mark as unread" made here).
      */
-    public function inbox(string $filter = 'all', string $q = '', int $page = 1, int $per = self::PAGE_SIZE, int $linkReads = self::LINK_READS): array
+    public function inbox(string $filter = 'all', string $q = '', int $page = 1, int $per = self::PAGE_SIZE, int $linkReads = self::LINK_READS, string $view = 'all'): array
     {
         $this->convs = null; // always the current lemlist list
         $sender = $this->sender() ?? ['userId' => (string) ($this->config['LEMLIST_SHARED_SENDER'] ?? '')];
         $labels = $this->labels(false);
         $marks = $this->unreadMarks();
+        $seen = $this->replySeen();
+        $seenNow = [];
         $all = [];
-        foreach ($this->conversations() as $c) {
+        foreach ($this->conversations() as $i => $c) {
             $cid = (string) ($c['contactId'] ?? '');
-            if ($cid === '') continue;
-            $unread = isset($marks[$cid]);
-            foreach ($c['users'] ?? [] as $u) if (($u['userId'] ?? '') === $sender['userId'] && empty($u['read'])) $unread = true;
+            $repTs = self::ts(is_string($c['lastRepliedAt'] ?? null) ? $c['lastRepliedAt'] : null);
+            if ($cid === '' || $repTs === 0) continue; // contacts who replied only
+            $sentTs = self::ts(is_string($c['lastSentAt'] ?? null) ? $c['lastSentAt'] : null);
+            $flag = false; // lemlist's own "unread" also flips on background events, so it only counts together with a new reply
+            foreach ($c['users'] ?? [] as $u) if (($u['userId'] ?? '') === $sender['userId'] && empty($u['read'])) $flag = true;
+            if (!$flag && $repTs > (int) ($seen[$cid] ?? 0)) $seenNow[$cid] = $repTs; // read in lemlist: this reply is seen
+            $newReply = $flag && $repTs > (int) ($seen[$cid] ?? 0) && $repTs > $sentTs;
+            $unread = isset($marks[$cid]) || $newReply;
+            $yourTurn = is_bool($c['isYourTurn'] ?? null) ? $c['isYourTurn'] : $repTs > $sentTs;
             $ids = self::convLabels($c);
             $names = $ids === null ? [] : $this->labelNames($ids, $labels['all']);
             $ourLabel = array_values(array_intersect($names, array_keys(self::OUR_LABEL_OUTCOME)))[0] ?? null;
@@ -1273,15 +1286,21 @@ final class CallDesk
                 if (($link[1] ?? '') !== '' && !$this->store->one('SELECT 1 FROM outcomes WHERE lead_id = ?', [$link[1]])) $this->setOutcome($link[1], self::OUR_LABEL_OUTCOME[$ourLabel]);
             }
             $contact = is_array($c['contact'] ?? null) ? $c['contact'] : [];
-            $all[] = ['c' => $c, 'cid' => $cid, 'unread' => $unread, 'labels' => $names, 'labelsKnown' => $ids !== null,
+            $all[] = ['c' => $c, 'cid' => $cid, 'unread' => $unread, 'labels' => $names, 'labelsKnown' => $ids !== null, 'repTs' => $repTs, 'yourTurn' => $yourTurn, 'i' => $i,
                 'email' => strtolower((string) ($c['contactEmail'] ?? $contact['email'] ?? '')),
                 'name' => trim((string) ($c['contactName'] ?? $contact['fullName'] ?? trim(($contact['firstName'] ?? '') . ' ' . ($contact['lastName'] ?? ''))))];
         }
+        if ($seenNow) $this->markRepliesSeen($seenNow);
+        usort($all, fn ($a, $b) => [$b['repTs'], $a['i']] <=> [$a['repTs'], $b['i']]); // newest reply first
         $unreadCount = count(array_filter($all, fn ($x) => $x['unread']));
+        $yourTurnCount = count(array_filter($all, fn ($x) => $x['yourTurn']));
         try {
             JsonStore::write($this->store->dir . '/' . self::UNREAD_FILE, ['count' => $unreadCount, 'at' => ($this->now)()]); // the Inbox badge on every page
         } catch (\Throwable) {
         }
+        if (!in_array($view, self::VIEWS, true)) $view = 'all';
+        if ($view === 'yourTurn') $all = array_filter($all, fn ($x) => $x['yourTurn']);
+        elseif ($view === 'recent7') $all = array_filter($all, fn ($x) => $x['repTs'] >= ($this->now)() - 7 * 86400);
         if (!in_array($filter, self::FILTERS, true)) $filter = 'all';
         if ($filter === 'unread') $all = array_filter($all, fn ($x) => $x['unread']);
         elseif ($filter !== 'all') $all = array_filter($all, fn ($x) => in_array($filter, $x['labels'], true));
@@ -1323,16 +1342,37 @@ final class CallDesk
             if (!is_string($preview) || trim($preview) === '') $preview = $ours ? ($c['lastRepliedMessagePreview'] ?? '') : ($c['lastSentMessagePreview'] ?? '');
             $channel = (string) ($ours ? ($c['lastSentChannel'] ?? $c['lastRepliedChannel'] ?? ($c['channels'][0] ?? 'email')) : ($c['lastRepliedChannel'] ?? ($c['channels'][0] ?? 'email')));
             $lead = $r['lead'];
+            $repCh = (string) ($c['lastRepliedChannel'] ?? ($c['channels'][0] ?? 'email'));
             $out[] = ['contactId' => $cid, 'leadId' => $leadId ?: ($lead['lead_id'] ?? null), 'name' => $r['name'], 'company' => $r['company'],
                 'campaignId' => $campaignId ?: null, 'campaign' => $camp['name'], 'campaignStatus' => $camp['status'],
                 'inCampaign' => $campaignId === null ? null : $campaignId !== '', // null: not known yet
                 'signal' => self::signalOf($lead), 'canLinkedin' => (bool) ($leadId ?: ($lead['lead_id'] ?? null)),
                 'channel' => str_contains($channel, 'linkedin') ? 'linkedin' : (str_contains($channel, 'whatsapp') ? 'whatsapp' : (str_contains($channel, 'sms') ? 'sms' : 'email')),
-                'unread' => $r['x']['unread'], 'at' => (string) ($c['lastActivityAt'] ?? max($repAt, $sentAt)), 'snippet' => self::snippet((string) $preview), 'ours' => $ours && trim((string) $preview) !== '',
+                'unread' => $r['x']['unread'], 'at' => $repAt, 'repliedAt' => $repAt, 'sentAt' => $sentAt !== '' ? $sentAt : null, 'yourTurn' => $r['x']['yourTurn'],
+                'repliedChannel' => str_contains($repCh, 'linkedin') ? 'linkedin' : (str_contains($repCh, 'whatsapp') ? 'whatsapp' : (str_contains($repCh, 'sms') ? 'sms' : 'email')), 'snippet' => self::snippet((string) $preview), 'ours' => $ours && trim((string) $preview) !== '',
                 'labels' => $r['x']['labels'], 'label' => array_values(array_intersect($r['x']['labels'], LemlistGuard::LABELS))[0] ?? null, 'labelsKnown' => $r['x']['labelsKnown']];
         }
-        return ['conversations' => $out, 'filter' => $filter, 'q' => $q, 'page' => $page, 'total' => $total, 'hasMore' => $page * $per < $total,
-            'unread' => $unreadCount, 'labels' => array_keys($labels['ours'])];
+        return ['conversations' => $out, 'filter' => $filter, 'view' => $view, 'q' => $q, 'page' => $page, 'total' => $total, 'hasMore' => $page * $per < $total,
+            'unread' => $unreadCount, 'yourTurn' => $yourTurnCount, 'labels' => array_keys($labels['ours'])];
+    }
+
+    private function replySeen(): array
+    {
+        return JsonStore::read($this->store->dir . '/' . self::REPLY_SEEN, []) ?: [];
+    }
+
+    /** @param array<string,int> $seen contact id => reply time now seen (ids and times only) */
+    private function markRepliesSeen(array $seen): void
+    {
+        try {
+            JsonStore::update($this->store->dir . '/' . self::REPLY_SEEN, [], function ($d) use ($seen) {
+                $d = is_array($d) ? $d : [];
+                foreach ($seen as $cid => $t) if ((int) $t > (int) ($d[$cid] ?? 0)) $d[$cid] = (int) $t;
+                return array_filter($d, fn ($t) => (int) $t > ($this->now)() - 400 * 86400); // ids and times only, about 12 months
+            });
+        } catch (\Throwable) {
+            // only affects the unread dot; next load tries again
+        }
     }
 
     /** "Mark as unread": lemlist has no API for it, so it is kept here (and counted in the badge) until the conversation is opened again. */
@@ -1368,6 +1408,10 @@ final class CallDesk
         $hasOlder = count($acts) >= self::THREAD_PAGE && (!isset($r['pagination']) || !empty($r['pagination']['nextPage']) || (int) ($r['pagination']['totalItems'] ?? 0) > $skip + count($acts));
         $this->linkFromActivities($contactId, $acts, !$hasOlder);
         if ($skip === 0) {
+            $newest = ($this->now)(); // opened: every reply so far is seen
+            foreach ($acts as $act) if (str_ends_with((string) ($act['type'] ?? ''), 'Replied')) $newest = max($newest, self::ts(is_string($act['createdAt'] ?? null) ? $act['createdAt'] : null));
+            $this->markRepliesSeen([$contactId => $newest]);
+            @unlink($this->store->dir . '/' . self::UNREAD_FILE);
             $marks = $this->unreadMarks();
             if (isset($marks[$contactId])) {
                 JsonStore::update($this->store->dir . '/' . self::UNREAD_MARKS, [], function ($d) use ($contactId) {

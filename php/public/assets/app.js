@@ -1086,7 +1086,7 @@
     var wantTask = new URLSearchParams(window.location.search).get("task"); // "Log call" on a manual call task
     var st = { sub: sub === "manual" || sub === "inbox" ? sub : "calls", data: null, error: null, msg: null, sel: null, ans: null, res: null, note: "", cb: "",
       attempt: newAttempt(), caller: "", logged: {}, mFilter: "all", mDone: {}, busy: false,
-      inbox: { filter: "all", q: "", page: 1, total: 0, hasMore: false, more: false, older: false, full: {}, list: null, unread: 0, sel: null, thread: null, ch: "email", draft: "", loading: false, sent: [] }, seen: {} };
+      inbox: { view: "all", filter: "all", yourTurn: 0, q: "", page: 1, total: 0, hasMore: false, more: false, older: false, full: {}, list: null, unread: 0, sel: null, thread: null, ch: "email", draft: "", loading: false, sent: [] }, seen: {} };
     var MT = { call: ["Call again", "sd-c-call"], li: ["LinkedIn message", "sd-c-message"], email: ["Email to review", "sd-c-email"], ooo: ["Out of office", "sd-c-fin"],
       visit: ["LinkedIn visit", "sd-c-invite"], task: ["Task", "sd-c-muted"] };
     var MF = [["all", "All"], ["call", "Calls"], ["li", "LinkedIn"], ["email", "Email"], ["ooo", "Out of office"], ["visit", "LinkedIn visit"], ["task", "Other"]];
@@ -1109,6 +1109,11 @@
       if (dayKey(d) === dayKey(now)) return tz(d, { hour: "2-digit", minute: "2-digit" });
       if (dayKey(d) === dayKey(new Date(now.getTime() - 86400000))) return "Yesterday";
       return tz(d, { day: "numeric", month: "short" });
+    }
+    function shortDay(iso) { // "6 Nov" (with the year when not this year)
+      if (!iso) return "";
+      var d = new Date(iso);
+      return tz(d, { day: "numeric", month: "short" }) + (tz(d, { year: "numeric" }) === tz(new Date(), { year: "numeric" }) ? "" : " " + tz(d, { year: "numeric" }));
     }
     function whenLong(iso) { return iso ? (dayKey(new Date(iso)) === dayKey(new Date()) ? "Today " + tz(new Date(iso), { hour: "2-digit", minute: "2-digit" }) : tz(new Date(iso), { day: "numeric", month: "short" }) + " " + tz(new Date(iso), { hour: "2-digit", minute: "2-digit" })) : ""; }
     function due(t) {
@@ -1145,9 +1150,9 @@
         });
       }, function (e) { st.error = e.message; }).then(render);
     }
-    // the lemlist inbox, as lemlist shows it: newest activity first, 25 at a time ("Load more"); a refresh keeps what is loaded
+    // the lemlist inbox, contacts who replied only, newest REPLY first (never lemlist's lastActivityAt), 25 at a time ("Load more"); a refresh keeps what is loaded
     function inboxQuery(page, per) {
-      return "/api/calls/inbox?filter=" + encodeURIComponent(st.inbox.filter) + "&q=" + encodeURIComponent(st.inbox.q) + "&page=" + page + (per ? "&per=" + per : "");
+      return "/api/calls/inbox?view=" + encodeURIComponent(st.inbox.view) + "&filter=" + encodeURIComponent(st.inbox.filter) + "&q=" + encodeURIComponent(st.inbox.q) + "&page=" + page + (per ? "&per=" + per : "");
     }
     function loadInbox(keepThread) {
       var ib = st.inbox;
@@ -1155,7 +1160,7 @@
       var url = keepThread && ib.page > 1 ? inboxQuery(1, ib.page * 25) : inboxQuery(1);
       if (!keepThread) ib.page = 1;
       return api(url).then(function (d) {
-        ib.list = d.conversations; ib.total = d.total; ib.hasMore = keepThread && ib.page > 1 ? ib.list.length < d.total : d.hasMore; ib.unread = d.unread; ib.loading = false;
+        ib.list = d.conversations; ib.total = d.total; ib.hasMore = keepThread && ib.page > 1 ? ib.list.length < d.total : d.hasMore; ib.unread = d.unread; ib.yourTurn = d.yourTurn || 0; ib.loading = false;
         setBadge("sd-badge-inbox", d.unread);
         if (!ib.sel && d.conversations.length) openThread(d.conversations[0].contactId);
         else if (keepThread && ib.sel) openThread(ib.sel, true);
@@ -1638,7 +1643,10 @@
         ib.qTimer = setTimeout(function () { ib.sel = null; loadInbox(); }, 350);
       });
       left.appendChild(h("div", { class: "sd-k-ihead" },
-        h("div", { class: "sd-o-between" }, h("h2", { class: "sd-o-h2", text: "Inbox" }), h("span", { class: "sd-muted sd-o-small", text: ib.unread + " unread · " + ib.total + (ib.filter === "all" && !ib.q ? " conversations" : " shown") + " · as in lemlist" })),
+        h("div", { class: "sd-o-between" }, h("h2", { class: "sd-o-h2", text: "Inbox" }), h("span", { class: "sd-muted sd-o-small", text: ib.unread + " new · " + ib.total + (ib.view === "all" && ib.filter === "all" && !ib.q ? " replies" : " shown") })),
+        h("div", { class: "sd-k-views", role: "group", "aria-label": "Show" }, [["all", "All replies"], ["yourTurn", "Your turn" + (ib.yourTurn ? " (" + ib.yourTurn + ")" : "")], ["recent7", "Replied in last 7 days"]].map(function (v) {
+          return btn(v[1], ib.view === v[0], function () { ib.view = v[0]; ib.sel = null; loadInbox(); }, "sd-btn-sm");
+        })),
         search,
         h("div", { class: "sd-k-chips", role: "group", "aria-label": "Inbox filter" }, [["all", "All"], ["unread", "Unread"], ["Interested", "Interested"], ["Meeting", "Meeting"], ["Not interested", "Not interested"], ["Out of office", "Out of office"]].map(function (f) {
           return btn(f[1], ib.filter === f[0], function () { ib.filter = f[0]; ib.sel = null; loadInbox(); }, "sd-btn-sm");
@@ -1648,11 +1656,13 @@
       (ib.list || []).forEach(function (c) {
         left.appendChild(h("button", { type: "button", class: "sd-k-conv" + (c.contactId === ib.sel ? " sd-k-conv-on" : ""), "aria-current": c.contactId === ib.sel ? "true" : null, onclick: function () { openThread(c.contactId); } },
           h("span", { class: "sd-o-between" }, h("span", { class: "sd-k-convname" + (c.unread ? " sd-k-unread" : "") }, h("span", { class: "sd-dot " + (c.unread ? "sd-c-accent" : "sd-k-nodot"), "aria-hidden": "true" }), c.name, c.unread ? h("span", { class: "sr-only", text: " (unread)" }) : null),
-            h("span", { class: "sd-muted sd-o-small", text: when(c.at) })),
+            c.yourTurn ? h("span", { class: "sd-k-turn", text: "Your turn" }) : null),
           h("span", { class: "sd-muted sd-o-small", text: campLine(c) }),
           h("span", { class: "sd-k-snippet" }, c.ours ? h("span", { class: "sd-k-you", text: "You: " }) : null, c.snippet || ""),
-          h("span", { class: "sd-k-chips6" }, h("span", { class: "sd-k-chip " + (CH[c.channel] || CH.email)[1], text: (CH[c.channel] || CH.email)[0] }),
-            (c.labels || []).map(function (l) { return h("span", { class: "sd-k-lbl " + (LBL[l] || "sd-c-muted"), text: l }); }))));
+          h("span", { class: "sd-k-dates" }, h("span", { class: "sd-k-chip " + (CH[c.repliedChannel] || CH.email)[1], text: (CH[c.repliedChannel] || CH.email)[0] }),
+            h("span", { class: "sd-k-replied", text: "Replied " + shortDay(c.repliedAt) }),
+            c.sentAt ? h("span", { class: "sd-muted sd-o-xsmall", text: "Last sent " + shortDay(c.sentAt) }) : null),
+          (c.labels || []).length ? h("span", { class: "sd-k-chips6" }, c.labels.map(function (l) { return h("span", { class: "sd-k-lbl " + (LBL[l] || "sd-c-muted"), text: l }); })) : null));
       });
       if (ib.hasMore) left.appendChild(h("div", { class: "sd-k-more" }, btn(ib.more ? "Loading…" : "Load more", null, loadMore, "sd-btn-sm")));
       var right = h("div", { class: "sd-k-iright" });
