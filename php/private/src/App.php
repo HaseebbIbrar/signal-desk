@@ -234,7 +234,7 @@ final class App
                     'outreach/lead' => $this->outreach()->lead(self::str($_GET['id'] ?? '', 64)),
                     'outreach/compare' => $this->outreach()->compare($this->outreachIds(), self::str($_GET['p'] ?? '7', 8)),
                     'calls' => $this->calls($user['email'])->view(),
-                    'calls/inbox' => $this->calls($user['email'])->inbox(self::str($_GET['filter'] ?? 'all', 20), self::str($_GET['q'] ?? '', 100), max(1, min(200, (int) ($_GET['page'] ?? 1))), max(1, min(500, (int) ($_GET['per'] ?? CallDesk::PAGE_SIZE)))),
+                    'calls/inbox' => $this->calls($user['email'])->inbox(self::str($_GET['filter'] ?? 'all', 20), self::str($_GET['q'] ?? '', 100), max(1, min(200, (int) ($_GET['page'] ?? 1))), max(1, min(500, (int) ($_GET['per'] ?? CallDesk::PAGE_SIZE))), CallDesk::LINK_READS, self::str($_GET['view'] ?? 'all', 20)),
                     'calls/thread' => $this->calls($user['email'])->thread(self::str($_GET['contactId'] ?? '', 64), max(0, min(5000, (int) ($_GET['skip'] ?? 0)))),
                     'calls/updates' => $this->calls($user['email'])->updates(),
                     'calls/search' => $this->calls($user['email'])->searchLeads(self::str($_GET['q'] ?? '', 100)),

@@ -40,20 +40,76 @@ function t_inbox_fixture(MockLemlist $m): void
     ];
 }
 
-test('inbox list (real API shape): all conversations in lemlist\'s order, latest activity first, sent-only too; the last message\'s preview with "You:" when ours', function () {
+test('inbox list (real API shape): contacts who replied only, newest reply first; reply + last sent dates, "Your turn"; the last message\'s preview with "You:" when ours', function () {
     $m = new MockLemlist();
     t_inbox_fixture($m);
     [$d] = t_desk([], 'jp@x.test', $m);
     $i = $d->inbox();
-    eq(['ctc_fxOurLast01', 'ctc_fxSentOnly1', 'ctc_fxTheirTurn1', 'ctc_fxTheirTurn2', 'ctc_fxOoo000001'], array_column($i['conversations'], 'contactId'));
+    eq(['ctc_fxOurLast01', 'ctc_fxTheirTurn1', 'ctc_fxTheirTurn2', 'ctc_fxOoo000001'], array_column($i['conversations'], 'contactId'), 'sent-only (no reply) is not listed');
     $by = array_column($i['conversations'], null, 'contactId');
-    eq(['Hi Chris, Thanks for getting back to me!', true, '2026-11-23T15:47:27.895Z'], [$by['ctc_fxOurLast01']['snippet'], $by['ctc_fxOurLast01']['ours'], $by['ctc_fxOurLast01']['at']], 'our message is the last one');
-    eq(['Hi Sam,', true], [$by['ctc_fxSentOnly1']['snippet'], $by['ctc_fxSentOnly1']['ours']], 'sent-only, as in lemlist');
-    eq(['for now my team is complete so no openings in the foreseeable future', false, 'linkedin'], [$by['ctc_fxTheirTurn2']['snippet'], $by['ctc_fxTheirTurn2']['ours'], $by['ctc_fxTheirTurn2']['channel']]);
+    eq(['Hi Chris, Thanks for getting back to me!', true, '2026-11-21T06:56:29.034Z', '2026-11-23T15:47:27.895Z', 'linkedin', false],
+        [$by['ctc_fxOurLast01']['snippet'], $by['ctc_fxOurLast01']['ours'], $by['ctc_fxOurLast01']['repliedAt'], $by['ctc_fxOurLast01']['sentAt'], $by['ctc_fxOurLast01']['repliedChannel'], $by['ctc_fxOurLast01']['yourTurn']], 'our message is the last one');
+    eq(['for now my team is complete so no openings in the foreseeable future', false, 'linkedin', true], [$by['ctc_fxTheirTurn2']['snippet'], $by['ctc_fxTheirTurn2']['ours'], $by['ctc_fxTheirTurn2']['channel'], $by['ctc_fxTheirTurn2']['yourTurn']]);
     eq([['Not interested'], 'Not interested'], [$by['ctc_fxTheirTurn2']['labels'], $by['ctc_fxTheirTurn2']['label']]);
+    eq([4, 3], [$i['total'], $i['yourTurn']]);
     $js = (string) file_get_contents(__DIR__ . '/../public/assets/app.js');
-    ok(str_contains($js, 'c.ours ? h("span", { class: "sd-k-you", text: "You: " })') && !str_contains($js, '"Needs reply"') && !str_contains($js, '"Your turn"') && !str_contains($js, 'Done, no reply needed'),
-        'no Needs reply / Your turn / Done any more');
+    ok(str_contains($js, 'c.ours ? h("span", { class: "sd-k-you", text: "You: " })') && str_contains($js, '"Replied " + shortDay(c.repliedAt)') && str_contains($js, '"Last sent " + shortDay(c.sentAt)')
+        && str_contains($js, 'c.yourTurn ? h("span", { class: "sd-k-turn", text: "Your turn" })') && str_contains($js, '["all", "All replies"]') && str_contains($js, '["recent7", "Replied in last 7 days"]'), 'row dates, badge and the view row');
+});
+
+test('inbox order: lastActivityAt never moves a contact up (Matteo case: replied 6 Nov, we sent 11 Nov, background activity 3 Dec); newest reply first', function () {
+    $m = new MockLemlist();
+    $matteo = t_ibx('ctc_fxMatteo01', 'Matteo Fixture', '2026-11-06T10:00:00.000Z', 'Thanks, not now', '2026-11-11T09:00:00.000Z', 'Hi Matteo,', 'email', false);
+    $matteo['lastActivityAt'] = '2026-12-03T07:00:00.000Z'; // a background event, newer than any message; lemlist also flags it unread
+    $m->rawInbox = [
+        $matteo,
+        t_ibx('ctc_fxNewer001', 'Nora Fixture', '2026-11-20T10:00:00.000Z', 'Yes, call me', '2026-11-18T09:00:00.000Z', 'Hi Nora,'),
+        t_ibx('ctc_fxOlder001', 'Olaf Fixture', '2026-11-01T10:00:00.000Z', 'Maybe later', '2026-10-30T09:00:00.000Z', 'Hi Olaf,'),
+    ];
+    $m->rawInbox[2]['lastActivityAt'] = '2026-12-02T07:00:00.000Z';
+    [$d, $store] = t_desk([], 'jp@x.test', $m);
+    $i = $d->inbox();
+    eq(['ctc_fxNewer001', 'ctc_fxMatteo01', 'ctc_fxOlder001'], array_column($i['conversations'], 'contactId'), 'by lastRepliedAt, not lastActivityAt');
+    $by = array_column($i['conversations'], null, 'contactId');
+    eq([false, false, '2026-11-06T10:00:00.000Z', '2026-11-11T09:00:00.000Z'], [$by['ctc_fxMatteo01']['unread'], $by['ctc_fxMatteo01']['yourTurn'], $by['ctc_fxMatteo01']['at'], $by['ctc_fxMatteo01']['sentAt']], 'not new: no new reply since our last message');
+    eq(0, $i['unread'], 'the badge does not count it either');
+    // a NEW reply arrives: up to the top and new
+    $m->rawInbox[0]['lastRepliedAt'] = '2026-12-04T08:00:00.000Z';
+    $m->rawInbox[0]['isYourTurn'] = true;
+    $i = $d->inbox();
+    eq(['ctc_fxMatteo01', 'ctc_fxNewer001', 'ctc_fxOlder001'], array_column($i['conversations'], 'contactId'));
+    eq([true, true, 1], [$i['conversations'][0]['unread'], $i['conversations'][0]['yourTurn'], $i['unread']]);
+    // read in lemlist: seen; a later background event (lemlist unread again, same reply) is not new
+    $m->rawInbox[0]['users'][0]['read'] = true;
+    eq(0, $d->inbox()['unread']);
+    $m->rawInbox[0]['users'][0]['read'] = false;
+    $m->rawInbox[0]['lastActivityAt'] = '2026-12-05T08:00:00.000Z';
+    $i = $d->inbox();
+    eq([0, 'ctc_fxMatteo01', false], [$i['unread'], $i['conversations'][0]['contactId'], $i['conversations'][0]['unread']]);
+    // opening the thread also marks the reply seen
+    $m->rawInbox[1]['users'][0]['read'] = false;
+    $m->rawInbox[1]['lastRepliedAt'] = '2026-12-04T09:00:00.000Z';
+    eq(1, $d->inbox()['unread']);
+    $m->rawThreads['ctc_fxNewer001'] = [t_act('act_n1', 'emailsReplied', '2026-12-04T09:00:00.000Z', '<p>Yes, call me</p>')];
+    $d->thread('ctc_fxNewer001');
+    $m->rawInbox[1]['users'][0]['read'] = false; // lemlist flips it back on some event
+    eq(0, $d->inbox()['unread']);
+    ok(!str_contains((string) file_get_contents($store->dir . '/' . CallDesk::REPLY_SEEN), '@'), 'reply-seen file: ids and times only');
+});
+
+test('inbox views: All replies · Your turn (isYourTurn, else lastRepliedAt > lastSentAt) · Replied in last 7 days; combined with filters and search', function () {
+    $m = new MockLemlist();
+    t_inbox_fixture($m);
+    unset($m->rawInbox[2]['isYourTurn']); // fxTheirTurn1: no flag, fall back to the dates (reply 13:32 > sent 08:11)
+    $m->rawInbox[3]['isYourTurn'] = false; // fxTheirTurn2: lemlist's flag wins over the dates
+    [$d] = t_desk([], 'jp@x.test', $m);
+    eq(['ctc_fxTheirTurn1', 'ctc_fxOoo000001'], array_column($d->inbox('all', '', 1, 25, 0, 'yourTurn')['conversations'], 'contactId'));
+    eq(['ctc_fxOoo000001'], array_column($d->inbox('Out of office', '', 1, 25, 0, 'yourTurn')['conversations'], 'contactId'));
+    eq([], $d->inbox('all', 'chris', 1, 25, 0, 'yourTurn')['conversations']);
+    $d->now = fn () => strtotime('2026-11-24T00:00:00Z');
+    $r = $d->inbox('all', '', 1, 25, 0, 'recent7');
+    eq([['ctc_fxOurLast01', 'ctc_fxTheirTurn1', 'ctc_fxTheirTurn2'], 'recent7', 3], [array_column($r['conversations'], 'contactId'), $r['view'], $r['total']]);
+    eq(['all', 4], [$d->inbox('all', '', 1, 25, 0, 'bogus')['view'], $d->inbox('all', '', 1, 25, 0, 'bogus')['total']], 'unknown view = All replies');
 });
 
 test('inbox filters, search and paging: All · Unread · Interested · Meeting · Not interested · Out of office; name, email or company; 25 at a time with Load more', function () {
@@ -68,12 +124,13 @@ test('inbox filters, search and paging: All · Unread · Interested · Meeting �
     eq(['ctc_fxTheirTurn1'], array_column($d->inbox('all', 'carla')['conversations'], 'contactId'), 'by name');
     eq(['ctc_fxTheirTurn2'], array_column($d->inbox('all', 'bart.fixture@')['conversations'], 'contactId'), 'by email');
     $p1 = $d->inbox('all', '', 1, 2);
-    eq([['ctc_fxOurLast01', 'ctc_fxSentOnly1'], 5, true], [array_column($p1['conversations'], 'contactId'), $p1['total'], $p1['hasMore']]);
-    $p3 = $d->inbox('all', '', 3, 2);
-    eq([['ctc_fxOoo000001'], false], [array_column($p3['conversations'], 'contactId'), $p3['hasMore']]);
+    eq([['ctc_fxOurLast01', 'ctc_fxTheirTurn1'], 4, true], [array_column($p1['conversations'], 'contactId'), $p1['total'], $p1['hasMore']]);
+    $p2 = $d->inbox('all', '', 2, 2);
+    eq([['ctc_fxTheirTurn2', 'ctc_fxOoo000001'], false], [array_column($p2['conversations'], 'contactId'), $p2['hasMore']]);
     // 120 conversations: every lemlist page of 50 is read
     $mock->rawInbox = [];
-    for ($i = 0; $i < 120; $i++) $mock->rawInbox[] = t_ibx(sprintf('ctc_fxMany%05d', $i), "Lead $i", null, null, sprintf('2026-11-%02dT%02d:00:00.000Z', 20 - intdiv($i, 24), 23 - $i % 24), 'Hi,');
+    for ($i = 0; $i < 120; $i++) $mock->rawInbox[] = t_ibx(sprintf('ctc_fxMany%05d', $i), "Lead $i", sprintf('2026-11-%02dT%02d:00:00.000Z', 20 - intdiv($i, 24), 23 - $i % 24), 'Yes', '2026-10-01T09:00:00.000Z', 'Hi,');
+    shuffle($mock->rawInbox); // lemlist's own order does not matter
     $from = count($mock->calls);
     $all = $d->inbox('all', '', 5, 25);
     eq([120, false, 20, 'ctc_fxMany00100'], [$all['total'], $all['hasMore'], count($all['conversations']), $all['conversations'][0]['contactId']]);
@@ -185,7 +242,8 @@ test('inbox campaign (real API shape): the newest activity with a campaignId set
         t_act('act_c2', 'linkedinReplied', '2026-11-21T06:56:29.034Z', 'No need to send more profiles', 'text', ['campaignId' => 'cam_bzYxH8vakqDC8WJgj', 'leadId' => 'lea_fxChris01']),
         t_act('act_c1', 'emailsSent', '2026-10-02T08:00:00.000Z', '<p>Hi</p>', 'message', ['campaignId' => 'cam_it000001', 'leadId' => 'lea_fxOld']),
     ];
-    $m->rawThreads['ctc_fxSentOnly1'] = [t_act('act_s1', 'emailsSent', '2026-11-22T16:00:00.000Z', '<p>Hi Sam,</p>', 'message', ['campaignId' => null, 'leadId' => null])];
+    $m->rawInbox[1]['lastRepliedAt'] = '2026-11-22T17:00:00.000Z'; // Sam replied (a direct contact, no campaign)
+    $m->rawThreads['ctc_fxSentOnly1'] = [t_act('act_s2', 'emailsReplied', '2026-11-22T17:00:00.000Z', '<p>Thanks</p>', 'message', ['campaignId' => null, 'leadId' => null]), t_act('act_s1', 'emailsSent', '2026-11-22T16:00:00.000Z', '<p>Hi Sam,</p>', 'message', ['campaignId' => null, 'leadId' => null])];
     $ten = [];
     for ($i = 9; $i >= 0; $i--) $ten[] = t_act("act_u$i", 'emailsReplied', sprintf('2026-11-1%dT10:00:00.000Z', $i), '<p>x</p>', 'message', ['campaignId' => null, 'leadId' => null]);
     $m->rawThreads['ctc_fxTheirTurn1'] = array_merge($ten, [t_act('act_u_old', 'emailsSent', '2026-10-01T10:00:00.000Z', '<p>first</p>', 'message', ['campaignId' => 'cam_hr000001', 'leadId' => 'lea_fxCarla'])]);

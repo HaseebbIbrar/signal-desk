@@ -252,16 +252,15 @@ test('calls: manual tasks: Send needs the confirm step (lemlist then sends the s
     eq(true, $r['refreshed'], 'already closed: nothing sent twice');
 });
 
-test('calls: the inbox mirrors lemlist: every conversation (sent-only too), latest activity first, unread, labels; opening marks it read; LinkedIn needs a lead', function () {
+test('calls: the inbox: contacts who replied, newest reply first, unread, labels; opening marks it read; LinkedIn needs a lead', function () {
     [$d, $store, $mock] = t_desk();
     $i = $d->inbox();
-    eq(['ctc_sent0001', 'ctc_hr02', 'ctc_ext01', 'ctc_it05', 'ctc_it02'], array_column($i['conversations'], 'contactId'), 'latest activity first; the sent-only conversation is there, as in lemlist');
-    eq([2, 5, false], [$i['unread'], $i['total'], $i['hasMore']]);
+    eq(['ctc_hr02', 'ctc_ext01', 'ctc_it05', 'ctc_it02'], array_column($i['conversations'], 'contactId'), 'newest reply first; the sent-only conversation is not listed');
+    eq([2, 4, false], [$i['unread'], $i['total'], $i['hasMore']]);
     $by = array_column($i['conversations'], null, 'contactId');
     eq(['Interested', ['Interested']], [$by['ctc_it05']['label'], $by['ctc_it05']['labels']]);
     eq([null, ['VIP']], [$by['ctc_it02']['label'], $by['ctc_it02']['labels']], 'other labels are shown, not ours to set');
     eq(['linkedin', 'Link BV'], [$by['ctc_hr02']['channel'], $by['ctc_hr02']['company']]);
-    eq([true, 'Hi Ciso, last note from me.'], [$by['ctc_sent0001']['ours'], $by['ctc_sent0001']['snippet']], 'our message last: "You:" in front');
     eq([false, 'Hi Jonathan, timing is good.'], [$by['ctc_it02']['ours'], $by['ctc_it02']['snippet']]);
     eq(['ctc_hr02', 'ctc_it02'], array_column($d->inbox('unread')['conversations'], 'contactId'));
     eq(['ctc_it05'], array_column($d->inbox('Interested')['conversations'], 'contactId'));
@@ -305,14 +304,14 @@ test('inbox row: the last message whoever wrote it ("You:" when ours), plain tex
     [$d, $store, $mock] = t_desk([], 'jp@x.test', $m);
     $c = fn () => array_column($d->inbox()['conversations'], null, 'contactId');
     $sam = $c()['ctc_scope0001'];
-    eq(['Hi Sam,', true, '2026-11-16T09:18:56.000Z'], [$sam['snippet'], $sam['ours'], $sam['at']], 'our message is the last one');
+    eq(['Hi Sam,', true, '2026-11-13T10:56:58.000Z', '2026-11-16T09:18:56.000Z'], [$sam['snippet'], $sam['ours'], $sam['repliedAt'], $sam['sentAt']], 'our message is the last one');
     $GLOBALS['__events'] = [];
     $d->thread('ctc_scope0001');
     $mock->inbox['ctc_scope0001']['thread'][] = ['_id' => 'act_new', 'type' => 'emailsReplied', 'createdAt' => '2026-11-17T12:00:00.000Z', 'message' => '<p>Great,</p><p>thanks! Tuesday 10:00 works for me.</p>'];
     $mock->inbox['ctc_scope0001']['lastActivityAt'] = '2026-11-17T12:00:00.000Z';
     $sam = $c()['ctc_scope0001'];
-    eq(['Great,', false, '2026-11-17T12:00:00.000Z'], [$sam['snippet'], $sam['ours'], $sam['at']], 'their reply is the last one');
-    eq('ctc_scope0001', $d->inbox()['conversations'][0]['contactId'], 'and the conversation moves to the top');
+    eq(['Great,', false, '2026-11-17T12:00:00.000Z', true], [$sam['snippet'], $sam['ours'], $sam['repliedAt'], $sam['yourTurn']], 'their reply is the last one');
+    eq('ctc_scope0001', $d->inbox()['conversations'][0]['contactId'], 'a new reply moves the conversation to the top');
     $long = '<p>' . str_repeat('Interesting profile, please send it over. ', 5) . '</p>';
     eq(90, mb_strlen(CallDesk::snippet($long)));
     ok(str_ends_with(CallDesk::snippet($long), '…'));
