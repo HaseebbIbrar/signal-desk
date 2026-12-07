@@ -8,6 +8,7 @@ final class App
 {
     private const MAX_BODY = 20000;
     private const MAX_BODY_JD = 80000; // job descriptions
+    private const MAX_BODY_BULK = 400000; // LinkedIn research: Bulk verify / Bulk add (up to 50 people)
     private ?Service $service = null;
 
     /** Version used when an asset's modification time can't be read (keeps the URL valid). */
@@ -277,7 +278,7 @@ final class App
                 $this->json(['error' => 'Expected JSON', 'code' => 'BAD_CONTENT_TYPE'], 415);
                 return;
             }
-            $max = str_starts_with($route, 'jd/') || str_starts_with($route, 'sourcing/') ? self::MAX_BODY_JD : self::MAX_BODY;
+            $max = str_ends_with($route, '-bulk') ? self::MAX_BODY_BULK : (str_starts_with($route, 'jd/') || str_starts_with($route, 'sourcing/') ? self::MAX_BODY_JD : self::MAX_BODY);
             $raw = (string) file_get_contents('php://input', false, null, 0, $max + 1);
             if (strlen($raw) > $max) throw new ValidationError('Request is too large');
             $body = json_decode($raw, true);
@@ -350,6 +351,16 @@ final class App
                     return $this->sourcing($user['email'])->verify(self::str($body['id'] ?? '', 40), self::str($body['candidate'] ?? '', 12), $body);
                 })(),
                 'sourcing/research/budget' => $this->sourcing($user['email'])->saveBudget($body['opened'] ?? null),
+                'sourcing/research/verify-bulk' => (function () use ($body, $user) {
+                    $this->limiter()->hit($user['email'], 'bulk');
+                    @set_time_limit(600);
+                    return $this->sourcing($user['email'])->verifyBulk(self::str($body['id'] ?? '', 40), is_string($body['json'] ?? null) ? $body['json'] : '');
+                })(),
+                'sourcing/research/add-bulk' => (function () use ($body, $user) {
+                    $this->limiter()->hit($user['email'], 'bulk');
+                    @set_time_limit(600);
+                    return $this->sourcing($user['email'])->addBulk(self::str($body['id'] ?? '', 40), is_string($body['json'] ?? null) ? $body['json'] : '');
+                })(),
                 'sourcing/linkedin' => (function () use ($body, $user) {
                     $this->limiter()->hit($user['email'], 'linkedin');
                     return $this->sourcing($user['email'])->startLinkedIn(self::str($body['id'] ?? '', 40));

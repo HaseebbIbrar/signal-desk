@@ -603,3 +603,8 @@ button.sd-o-action:hover { background: #33224f; }
 .sd-s-mustrow { flex-wrap: nowrap; }
 .sd-s-grow { flex: 1 1 320px; width: auto; min-width: 160px; }
 @media (max-width: 700px) { .sd-s-mustrow { flex-wrap: wrap; } }
+/* LinkedIn research: Bulk verify / Bulk add */
+.sd-s-format { margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; background: var(--sd-surface-2, rgba(127,127,127,.08)); border-radius: 6px; max-height: 360px; overflow: auto; }
+.sd-s-bulk { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; min-height: 180px; width: 100%; }
+.sd-s-bulk-results { margin: 4px 0 0 20px; padding: 0; display: grid; gap: 2px; font-size: 13px; }
+.sd-s-ok { color: var(--sd-text, inherit); }
