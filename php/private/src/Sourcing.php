@@ -1502,6 +1502,7 @@ TXT;
             $s['status'] = 'running';
             $s['error'] = null;
             if ($s['phase'] === 'done') $s['phase'] = 'finish';
+            foreach (['atlas' => 'Atlas', 'prospeo' => 'Prospeo'] as $src => $name) $this->log($s, self::funnel($s, $src, "$name funnel (when it stopped)"));
             $this->log($s, self::RESUMED);
             $done = true;
             return $s;
