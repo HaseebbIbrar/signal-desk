@@ -1380,7 +1380,7 @@ final class MockAtlas
             foreach ($this->projectCandidates[$m[1]] ?? [] as $i => $c) {
                 $p = $this->people[$c['personId']] ?? ['id' => $c['personId'], 'firstName' => '', 'lastName' => '', 'identities' => []];
                 $rows[] = ['id' => self::uuid("pc-{$m[1]}-$i"), 'person' => ['id' => $p['id'], 'firstName' => $p['firstName'], 'lastName' => $p['lastName'],
-                    'identities' => ($q['expand'] ?? '') === 'identities' ? $p['identities'] : []], 'stage' => ['name' => $c['stage']], 'rejectedAt' => $c['rejectedAt']];
+                    'headline' => $p['headline'] ?? null, 'identities' => ($q['expand'] ?? '') === 'identities' ? $p['identities'] : []], 'stage' => ['name' => $c['stage']], 'rejectedAt' => $c['rejectedAt']];
             }
             $r = $paged($rows);
             $r['pagination']['hasMore'] = $page < $r['pagination']['totalPages'];

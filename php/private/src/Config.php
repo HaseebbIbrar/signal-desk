@@ -19,6 +19,7 @@ final class Config
         'PROSPEO_BACKEND', 'PROSPEO_API_KEY', 'PROSPEO_DAILY_CREDIT_CAP',
         'LEMLIST_BACKEND', 'LEMLIST_API_KEY', 'LEMLIST_WEBHOOK_SECRET', 'LEMLIST_USER_MAP', 'LEMLIST_SHARED_SENDER', 'LEMLIST_SENDER_ALLOWED', 'LEMLIST_ATTRIBUTION', 'LEMLIST_SHOW_STOPPED', 'LEMLIST_WRITES',
         'SOURCING_WRITES', 'SOURCING_SHAREPOINT', 'SOURCING_DRIVE_ID', 'SOURCING_FOLDER', 'SOURCING_MAX_CLAUDE_EUR', 'SOURCING_MAX_PROSPEO_CREDITS',
+        'LINKEDIN_TASK_ID', 'LINKEDIN_TASK_TOKEN',
     ];
 
     /** @return array<string,string> validated settings */
@@ -116,6 +117,11 @@ final class Config
         if (($c['SOURCING_MAX_PROSPEO_CREDITS'] ?? '') !== '' && (!ctype_digit($c['SOURCING_MAX_PROSPEO_CREDITS']) || (int) $c['SOURCING_MAX_PROSPEO_CREDITS'] < 1 || (int) $c['SOURCING_MAX_PROSPEO_CREDITS'] > 40)) {
             throw new ConfigError('SOURCING_MAX_PROSPEO_CREDITS must be a whole number between 1 and 40.');
         }
+        // the LinkedIn task (a Claude Code routine): its id and token, set by bin/set-linkedin-task.php (both or neither)
+        foreach (['LINKEDIN_TASK_ID', 'LINKEDIN_TASK_TOKEN'] as $k) $c[$k] = trim((string) ($c[$k] ?? ''));
+        if ($c['LINKEDIN_TASK_ID'] !== '' && !preg_match('/^trig_[A-Za-z0-9]{6,80}$/', $c['LINKEDIN_TASK_ID'])) throw new ConfigError('LINKEDIN_TASK_ID must look like trig_… (run bin/set-linkedin-task.php).');
+        if ($c['LINKEDIN_TASK_TOKEN'] !== '' && !preg_match('/^sk-ant-oat01-[A-Za-z0-9_-]{20,300}$/', $c['LINKEDIN_TASK_TOKEN'])) throw new ConfigError('LINKEDIN_TASK_TOKEN must look like sk-ant-oat01-… (run bin/set-linkedin-task.php).');
+        if (($c['LINKEDIN_TASK_ID'] === '') !== ($c['LINKEDIN_TASK_TOKEN'] === '')) throw new ConfigError('Set both LINKEDIN_TASK_ID and LINKEDIN_TASK_TOKEN, or neither (bin/set-linkedin-task.php).');
         $c['LEMLIST_SHOW_STOPPED'] = in_array(strtolower(trim((string) ($c['LEMLIST_SHOW_STOPPED'] ?? ''))), ['1', 'true', 'yes'], true) ? 'true' : 'false';
         if ($c['APP_ENV'] === 'production' && $c['APP_ORIGIN'] === '') {
             throw new ConfigError('APP_ORIGIN must be set in production (e.g. https://signals.swooscale.com).');

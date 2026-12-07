@@ -635,6 +635,7 @@
     if (!sw.prospeo) off.push("Prospeo is off: only the Atlas pool is searched.");
     if (!sw.writes) off.push("Approve → Atlas is in preview mode (SOURCING_WRITES " + (sw.sourcingWrites ? "on" : "off") + ", ATLAS_WRITES " + (sw.atlasWrites ? "on" : "off") + "): nothing is revealed or written.");
     if (!sw.sharepoint) off.push("SharePoint saving is off (SOURCING_SHAREPOINT): the Excel file is a download.");
+    if (sw.linkedinTask === false) off.push("LinkedIn task not set up (LINKEDIN_TASK_ID / LINKEDIN_TASK_TOKEN): Start search does not start it; its own hourly schedule still picks searches up.");
     return off.length ? sBanner("warn", off.join("\n")) : null;
   }
 
@@ -653,20 +654,20 @@
       if (!d.searches.length) { root.appendChild(h("p", { class: "sd-o-text sd-muted", text: "No searches yet. Start one with New search." })); return; }
       var rows = d.searches.map(function (s) {
         var c = s.counts || {};
-        var status = s.status === "running" ? "Searching… (" + s.phase + ")" : s.status === "draft" ? "Draft brief" : s.status === "failed" ? "Stopped" : "Done";
+        var status = s.label || s.status;
         return h("tr", null,
           h("td", { class: "sd-left", text: sDate(s.createdAt) }),
           h("td", { class: "sd-left" }, h("a", { href: "/sourcing/search?id=" + encodeURIComponent(s.id), text: s.title || "(untitled)" })),
           h("td", { class: "sd-left", text: s.company || "" }),
           h("td", { class: "sd-left", text: s.project ? s.project.name + (s.project.company ? " · " + s.project.company : "") : "—" }),
-          h("td", { class: "sd-left", text: status + (s.research ? " · LinkedIn research waiting" : "") }),
-          h("td", { text: fmt(c.shortlist) }), h("td", { text: fmt((c.excluded || 0) + (c.held || 0) + (c.rejected || 0)) }), h("td", { text: fmt(c.approved) }),
+          h("td", { class: "sd-left", text: status }),
+          h("td", { text: fmt(c.shortlist) }), h("td", { text: fmt(c.reserve || 0) }), h("td", { text: fmt((c.excluded || 0) + (c.held || 0) + (c.rejected || 0)) }), h("td", { text: fmt(c.approved) }),
           h("td", { class: "sd-left" }, s.file && s.file.url ? h("a", { href: safeHref(s.file.url), target: "_blank", rel: "noopener", text: "Excel (SharePoint)" })
-            : s.status === "done" ? h("a", { href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }) : null));
+            : s.status === "done" || s.status === "linkedin" ? h("a", { href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }) : null));
       });
       root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table sd-o-table-wide" },
-        h("thead", null, h("tr", null, ["Date", "Job", "Company", "Atlas job", "Status", "Shortlisted", "Excluded / held", "Approved", "File"].map(function (t, i) {
-          return h("th", { class: i < 5 || i === 8 ? "sd-left" : null, text: t });
+        h("thead", null, h("tr", null, ["Date", "Job", "Company", "Atlas job", "Status", "Shortlisted", "Reserve", "Excluded / held", "Approved", "File"].map(function (t, i) {
+          return h("th", { class: i < 5 || i === 9 ? "sd-left" : null, text: t });
         }))), h("tbody", null, rows))));
     }, function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
   }
@@ -679,21 +680,26 @@
     app.appendChild(root);
     var url = sInput("jobUrl", params.get("jobUrl") || "", { type: "url", placeholder: "https://…", autocomplete: "off" });
     var text = sArea("jobText", "", 12);
+    var needed = sInput("needed", "50", { type: "number", min: "5", max: "200", step: "1", required: true });
     var pasteBox = sField("Job text (paste the whole advert)", text, "Used when the page cannot be read (LinkedIn, Indeed, login walls).");
     pasteBox.classList.add("sd-hidden");
     var msg = h("div", { class: "sd-o-stack-s" });
     var go = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Read the ad" });
     root.appendChild(sHead("New search", "Paste the job ad link. Claude reads it and proposes a brief you can edit before anything is searched."));
-    root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" }, sField("Job URL", url), pasteBox, h("div", { class: "sd-o-wrap" }, go), msg));
+    root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" }, sField("Job URL", url), pasteBox,
+      sField("Candidates needed", needed, "5 to 200. Atlas, Prospeo and LinkedIn work towards this number; the top ones are the shortlist, the rest go to Reserve."),
+      h("div", { class: "sd-o-wrap" }, go), msg));
     function say(kind, t) { clear(msg); if (t) msg.appendChild(sBanner(kind, t)); }
     function brief(jobText) {
       say("", "");
       msg.appendChild(h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Claude is reading the ad…"));
-      return api("/api/sourcing/brief", { method: "POST", body: { jobUrl: url.value.trim(), jobText: jobText } }).then(function (v) {
+      return api("/api/sourcing/brief", { method: "POST", body: { jobUrl: url.value.trim(), jobText: jobText, needed: Number(needed.value) } }).then(function (v) {
         window.location.href = "/sourcing/search?id=" + encodeURIComponent(v.search.id);
       }, function (e) { say("error", e.message); go.disabled = false; });
     }
     go.addEventListener("click", function () {
+      var n = Number(needed.value);
+      if (!(n >= 5 && n <= 200 && Math.floor(n) === n)) { say("error", "Candidates needed: a whole number from 5 to 200."); needed.focus(); return; }
       go.disabled = true;
       if (text.value.trim().length >= 200) { brief(text.value); return; }
       if (!url.value.trim()) { say("error", "Paste the job URL, or the job text."); go.disabled = false; return; }
@@ -716,7 +722,7 @@
     var root = h("div", { class: "sd-o sd-o-stack" });
     app.appendChild(root);
     function load() {
-      return api("/api/sourcing/search?id=" + encodeURIComponent(id)).then(function (v) { st.v = v; render(); if (v.search.status === "running") poll(); },
+      return api("/api/sourcing/search?id=" + encodeURIComponent(id)).then(function (v) { st.v = v; render(); if (v.search.status === "running") poll(); else if (v.search.status === "linkedin") watch(); },
         function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
     }
     function poll() { // the search runs one step per request while this page is open (and on the server's cron)
@@ -728,6 +734,11 @@
           if (v.search.status === "running") setTimeout(next, v.busy ? 3000 : 300); else st.polling = false;
         }, function (e) { st.msg = ["error", e.message]; st.polling = false; render(); });
       })();
+    }
+    function watch() { // waiting for LinkedIn research: refresh every minute while the page is open
+      if (st.watching) return;
+      st.watching = true;
+      setTimeout(function () { st.watching = false; if (!document.hidden && st.v && st.v.search.status === "linkedin") load(); else if (st.v && st.v.search.status === "linkedin") watch(); }, 60000);
     }
     function act(path, body, okMsg) {
       return api(path, { method: "POST", body: Object.assign({ id: id }, body) }).then(function (v) {
@@ -746,7 +757,8 @@
       if (s.status === "draft") { renderBrief(s); return; }
       if (s.status === "running") {
         root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
-          h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Searching… step: " + s.phase + " · " + s.counts.raw + " profiles so far"),
+          h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Searching… " + s.progress.text + " · step: " + s.phase + " · " + s.counts.raw + " profiles so far"),
+          linkedinLine(s),
           h("ol", { class: "sd-s-log" }, s.log.slice(-12).map(function (l) { return h("li", { text: l }); })),
           h("p", { class: "sd-o-small sd-muted", text: "Keep this page open to follow it; the server also continues it every few minutes." })));
         return;
@@ -761,6 +773,7 @@
         seniority: sInput("seniority", b.seniority), titles: sArea("titles", b.titles.join("\n"), 4), keywords: sArea("keywords", b.keywords.join("\n"), 3),
         nice: sArea("niceToHaves", b.niceToHaves.join("\n"), 3), languages: sInput("languages", b.languages.join(", ")),
         distance: sInput("distanceKm", s.distanceKm, { type: "number", min: "5", max: "300", step: "5" }),
+        needed: sInput("needed", s.needed, { type: "number", min: "5", max: "200", step: "1", required: true }),
         officeDays: h("select", { class: "sd-k-select", name: "officeDays" }, ["yes", "no", "unknown"].map(function (o) { return h("option", { value: o, selected: b.officeDays === o, text: o }); })),
         contract: h("select", { class: "sd-k-select", name: "contract" }, [["permanent", "Permanent"], ["freelance", "Freelance"]].map(function (o) { return h("option", { value: o[0], selected: s.contract === o[0], text: o[1] }); })),
         project: h("select", { class: "sd-k-select", name: "projectId" }, h("option", { value: "", text: "— pick the Atlas job —" }))
@@ -792,7 +805,7 @@
       var save = h("button", { type: "button", class: "sd-btn", text: "Save brief" });
       var start = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Start search" });
       function payload() {
-        return { contract: f.contract.value, distanceKm: Number(f.distance.value), projectId: f.project.value, brief: {
+        return { contract: f.contract.value, distanceKm: Number(f.distance.value), needed: Number(f.needed.value), projectId: f.project.value, brief: {
           title: f.title.value, company: f.company.value, officeCity: f.officeCity.value, officeAddress: f.officeAddress.value, officeDays: f.officeDays.value,
           seniority: f.seniority.value, titles: sLines(f.titles.value), keywords: sLines(f.keywords.value), niceToHaves: sLines(f.nice.value),
           languages: f.languages.value.split(",").map(function (x) { return x.trim(); }).filter(Boolean),
@@ -806,23 +819,41 @@
       root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
         h("h2", { class: "sd-o-h2", text: "Brief (edit before searching)" }),
         s.jobUrl ? h("p", { class: "sd-o-small" }, "Ad: ", h("a", { href: safeHref(s.jobUrl), target: "_blank", rel: "noopener", text: s.jobUrl })) : null,
-        h("div", { class: "sd-s-grid" }, sField("Job title", f.title), sField("Company", f.company), sField("Permanent / Freelance", f.contract), sField("Atlas job", f.project),
+        h("div", { class: "sd-s-grid" }, sField("Job title", f.title), sField("Company", f.company), sField("Permanent / Freelance", f.contract), sField("Atlas job", f.project), sField("Candidates needed", f.needed, "5 to 200"),
           sField("Office city", f.officeCity), sField("Office address", f.officeAddress), sField("Office days", f.officeDays),
           sField("Distance limit (km, straight line)", f.distance, s.office ? "Office found on the map ✓" : "Office not found on the map: check the city (distance is then not checked)"),
           sField("Seniority", f.seniority), sField("Languages", f.languages, "Comma-separated")),
         h("h3", { class: "sd-o-strong", text: "Must-haves (a missing must-have excludes, whatever the score)" }), mustBox,
         h("div", { class: "sd-s-grid" }, sField("Search titles for Prospeo (one per line)", f.titles), sField("Keywords (one per line)", f.keywords), sField("Nice-to-haves (one per line)", f.nice)),
-        h("p", { class: "sd-o-small sd-muted", text: "Limits for this search: Claude €" + s.limits.maxClaudeEur.toFixed(2) + " · Prospeo " + s.limits.maxProspeoCredits + " search credits (Settings). Searching never reveals phones." }),
+        h("p", { class: "sd-o-small sd-muted", text: "Limits for this search: Claude €" + s.limits.maxClaudeEur.toFixed(2) + " · Prospeo " + s.limits.maxProspeoCredits + " search credits · minimum score " + s.minScore + " (Settings). People already found for this Atlas job are skipped. Searching never reveals phones." }),
         h("div", { class: "sd-o-wrap" }, save, start)));
+    }
+
+    // LinkedIn research status: Waiting / Running since HH:MM (Claude session) / Done / Not started (reason), and the start button
+    function linkedinLine(s) {
+      var li = s.linkedin || {};
+      var box = h("div", { class: "sd-o-wrap sd-o-small" }, h("span", { class: "sd-o-strong", text: "LinkedIn research: " }), h("span", { text: li.text || "" }),
+        li.sessionUrl ? h("a", { href: safeHref(li.sessionUrl), target: "_blank", rel: "noopener", text: "Claude session" }) : null,
+        s.verification ? h("span", { class: "sd-muted", text: "· " + s.verification.text }) : null);
+      if ((s.status === "running" || s.status === "linkedin") && li.state !== "running" && li.state !== "off") {
+        box.appendChild(h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "Start LinkedIn research now", onclick: function (e) {
+          e.target.disabled = true; act("/api/sourcing/linkedin", {}).catch(function () {});
+        } }));
+      }
+      return box;
     }
 
     function renderResults(v) {
       var s = v.search, n = s.counts;
-      var lists = { shortlist: [], excluded: [] };
-      v.candidates.forEach(function (c) { (c.status === "shortlist" || c.status === "approved" ? lists.shortlist : lists.excluded).push(c); });
-      root.appendChild(h("div", { class: "sd-o-tiles" }, [["Profiles found", n.raw], ["Shortlisted", n.shortlist], ["Approved → Atlas", n.approved], ["Excluded", n.excluded], ["Held back", n.held], ["Rejected", n.rejected]].map(function (t) {
-        return h("div", { class: "sd-card sd-o-tile sd-c-accent" }, h("span", { class: "sd-o-tile-label sd-muted", text: t[0] }), h("span", { class: "sd-o-tile-value", text: fmt(t[1]) }));
+      var lists = { shortlist: [], reserve: [], excluded: [] };
+      v.candidates.forEach(function (c) { (c.status === "shortlist" || c.status === "approved" ? lists.shortlist : c.status === "reserve" ? lists.reserve : lists.excluded).push(c); });
+      root.appendChild(h("p", { class: "sd-o-text sd-o-strong", id: "search-label", text: s.label }));
+      root.appendChild(h("div", { class: "sd-o-tiles" }, [["Found", s.progress.found + " of " + s.needed], ["Shortlisted", n.shortlist], ["Reserve", n.reserve], ["Approved → Atlas", n.approved],
+        ["Excluded", n.excluded], ["Held back", n.held], ["Rejected", n.rejected]].map(function (t) {
+        return h("div", { class: "sd-card sd-o-tile sd-c-accent" }, h("span", { class: "sd-o-tile-label sd-muted", text: t[0] }), h("span", { class: "sd-o-tile-value", text: typeof t[1] === "number" ? fmt(t[1]) : t[1] }));
       })));
+      root.appendChild(h("p", { class: "sd-o-small sd-muted", text: s.progress.text + (s.known.excluded ? " · " + s.known.excluded + " skipped as already known for this Atlas job" : "") }));
+      root.appendChild(linkedinLine(s));
       var file = s.file || {};
       var research = h("label", { class: "sd-o-wrap-xs sd-o-small" }, h("input", { type: "checkbox", checked: !!s.research.waiting, onchange: function (e) { act("/api/sourcing/research", { waiting: e.target.checked }).catch(function () {}); } }), "Waiting for LinkedIn research");
       root.appendChild(h("div", { class: "sd-o-wrap" },
@@ -831,7 +862,8 @@
         h("button", { type: "button", class: "sd-btn", text: "Save Excel again", onclick: function () { act("/api/sourcing/publish", {}).then(load, function () {}); } }),
         research));
       if (file.error) root.appendChild(sBanner(file.permission ? "warn" : "error", "Excel not saved to SharePoint: " + file.error + (file.permission ? "\n" + file.permission : "")));
-      root.appendChild(h("div", { class: "sd-o-wrap", role: "tablist" }, [["shortlist", "Shortlist (" + lists.shortlist.length + ")"], ["excluded", "Excluded & held back (" + lists.excluded.length + ")"], ["notes", "Notes"]].map(function (t) {
+      root.appendChild(h("div", { class: "sd-o-wrap", role: "tablist" }, [["shortlist", "Shortlist (" + lists.shortlist.length + ")"], ["reserve", "Reserve (" + lists.reserve.length + ")"],
+        ["excluded", "Excluded & held back (" + lists.excluded.length + ")"], ["notes", "Notes"]].map(function (t) {
         return h("button", { type: "button", role: "tab", "aria-selected": st.tab === t[0] ? "true" : "false", class: "sd-btn" + (st.tab === t[0] ? " sd-btn-on" : ""), text: t[1], onclick: function () { st.tab = t[0]; render(); } });
       })));
       if (st.tab === "notes") { root.appendChild(notes(s)); return; }
@@ -846,16 +878,18 @@
           })))));
         return;
       }
+      var rows = st.tab === "reserve" ? lists.reserve : lists.shortlist;
+      if (st.tab === "reserve") root.appendChild(h("p", { class: "sd-o-small sd-muted", text: "Qualified, but beyond the " + s.needed + " needed. When someone on the shortlist is rejected, held back or fails the LinkedIn check, the best reserve person moves up (see Notes)." }));
       var langs = s.languages || ["dutch"];
       var head = ["Score", "Name", "Current company", "Title", "Skills for this job", "Years exp.", "Location", "Distance (km)"]
-        .concat(langs.map(function (l) { return l.charAt(0).toUpperCase() + l.slice(1); })).concat(["Employment type", "Phone", "LinkedIn", "Flags", ""]);
+        .concat(langs.map(function (l) { return l.charAt(0).toUpperCase() + l.slice(1); })).concat(["Employment type", "Phone", "LinkedIn", "LinkedIn status", "Changes found", "Flags", ""]);
       root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table sd-o-table-wide sd-s-results" },
         h("thead", null, h("tr", null, head.map(function (t, i) { return h("th", { class: i === 0 || i === 5 || i === 7 ? null : "sd-left", text: t }); }))),
-        h("tbody", null, lists.shortlist.map(function (c) {
+        h("tbody", null, rows.map(function (c) {
           var p = c.push || {};
           var actions = c.status === "approved" ? h("span", { class: "sd-o-strong", text: "In Atlas ✓" })
             : h("div", { class: "sd-o-stack-xs" },
-              h("button", { type: "button", class: "sd-btn sd-btn-sm sd-btn-on", disabled: !!st.busy[c.id], text: st.busy[c.id] ? "Working…" : "Approve → Atlas", onclick: function () { approve(c); } }),
+              c.status === "shortlist" ? h("button", { type: "button", class: "sd-btn sd-btn-sm sd-btn-on", disabled: !!st.busy[c.id], text: st.busy[c.id] ? "Working…" : "Approve → Atlas", onclick: function () { approve(c); } }) : null,
               h("button", { type: "button", class: "sd-btn sd-btn-sm", disabled: !!st.busy[c.id], text: "Reject", onclick: function () { act("/api/sourcing/reject", { candidate: c.id }).catch(function () {}); } }),
               p.state === "error" ? h("span", { class: "sd-o-small sd-s-err", text: p.error }) : null);
           return h("tr", null,
@@ -870,6 +904,8 @@
             h("td", { class: "sd-left", text: c.employment }),
             h("td", { class: "sd-left", text: c.phone || "" }),
             h("td", { class: "sd-left" }, c.linkedin ? h("a", { href: safeHref(c.linkedin), target: "_blank", rel: "noopener", text: "Profile" }) : null),
+            h("td", { class: "sd-left", text: c.linkedinStatus }),
+            h("td", { class: "sd-left" }, h("ul", { class: "sd-s-flags" }, (c.changes || []).map(function (x) { return h("li", { text: x }); }))),
             h("td", { class: "sd-left" }, h("ul", { class: "sd-s-flags" }, (c.flags || []).map(function (x) { return h("li", { text: x }); }))),
             h("td", { class: "sd-left" }, actions));
         })))));
@@ -889,7 +925,10 @@
     }
     function notes(s) {
       var b = s.brief, u = s.usage;
-      var rows = [["Job ad", s.jobUrl], ["Atlas job", s.project ? s.project.name + " · " + s.project.company : ""], ["Contract", s.contract], ["Office", [b.officeAddress, b.officeCity].filter(Boolean).join(", ") + " · office days: " + b.officeDays],
+      var rows = [["Status", s.label], ["Candidates needed", String(s.needed)], ["Found", s.progress.text], ["Minimum score", s.minScore + "/100"],
+        ["Already known (skipped)", s.known.excluded + " (earlier searches " + s.known.earlier + ", in the Atlas job " + s.known.atlas + ")"],
+        ["LinkedIn", (s.linkedin ? s.linkedin.text : "") + (s.verification ? " · " + s.verification.text : "")],
+        ["Job ad", s.jobUrl], ["Atlas job", s.project ? s.project.name + " · " + s.project.company : ""], ["Contract", s.contract], ["Office", [b.officeAddress, b.officeCity].filter(Boolean).join(", ") + " · office days: " + b.officeDays],
         ["Distance limit", s.distanceKm + " km (straight line)"], ["Seniority", b.seniority], ["Must-haves", b.mustHaves.map(function (m) { return m.text + " [" + m.check + "]" + (m.allowUnverified ? " (unverified allowed)" : ""); }).join("\n")],
         ["Nice-to-haves", b.niceToHaves.join("\n")], ["Languages", b.languages.join(", ")], ["Searched titles", (u.titles && u.titles.length ? u.titles : b.titles).join(", ")], ["Searched location", u.location || "Belgium"],
         ["Keywords", b.keywords.join(", ")], ["Clients held back", s.clients.join(", ")],
@@ -902,64 +941,139 @@
     load();
   }
 
-  // ---- LinkedIn research queue (for a Claude-in-Chrome task): plain labelled inputs, never reveals phones
+  // ---- LinkedIn research (worked by a Claude-in-Chrome task, or by hand): plain labelled inputs with stable ids, never reveals phones.
+  // Per search: 1) verify the shortlisted Atlas/Prospeo people (highest score first), 2) add new people until the target is reached.
   function sourcingResearchPage() {
     clear(app);
     var root = h("div", { class: "sd-o sd-o-stack" });
     app.appendChild(root);
+    var flash = null; // the last result, shown above the list after it reloads
     function load() {
       api("/api/sourcing/research").then(render, function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
     }
+    function labelled(id, label, inp) {
+      inp.id = id;
+      return h("div", { class: "sd-s-field" }, h("label", { for: id, class: "sd-o-label", text: label }), inp);
+    }
+    function textInput(name, type, required) {
+      return h("input", { class: "sd-input sd-s-input", type: type || "text", name: name, required: !!required, autocomplete: "off" });
+    }
+    function budgetCard(b) {
+      var inp = h("input", { class: "sd-input sd-s-input", type: "number", min: "0", max: "5000", step: "1", name: "opened", value: String(b.opened) });
+      var msg = h("div", { id: "research-budget-result", role: "status", "aria-live": "polite" });
+      var save = h("button", { type: "button", class: "sd-btn", id: "research-budget-save", text: "Save profiles opened today" });
+      save.addEventListener("click", function () {
+        save.disabled = true; clear(msg);
+        api("/api/sourcing/research/budget", { method: "POST", body: { opened: Number(inp.value) } }).then(function () { load(); },
+          function (e) { msg.appendChild(sBanner("error", e.message)); save.disabled = false; });
+      });
+      return h("section", { class: "sd-card sd-o-pad sd-o-stack-s", id: "research-budget", "aria-label": "Daily LinkedIn profile budget" },
+        h("p", { class: "sd-o-text sd-o-strong", id: "research-budget-text", text: "LinkedIn " + b.text + (b.used ? ": budget used up, stop for today (the next run continues)" : "") }),
+        h("div", { class: "sd-o-wrap" }, labelled("research-budget-opened", "Profiles opened today", inp), save), msg);
+    }
     function render(d) {
       clear(root);
-      root.appendChild(sHead("LinkedIn research", "Searches waiting for LinkedIn research. Add people found on LinkedIn; each goes through the same rules and Claude scoring. Phones are never revealed here."));
+      root.appendChild(sHead("LinkedIn research", "Searches waiting for LinkedIn research. First verify the shortlisted people, then add new people until the target is reached. Phones are never revealed here."));
+      if (flash) { root.appendChild(h("div", { id: "research-message", role: "status" }, sBanner("ok", flash))); flash = null; }
+      root.appendChild(budgetCard(d.budget));
+      if (d.run) root.appendChild(h("p", { class: "sd-o-small sd-muted", id: "research-run", text: "A LinkedIn run is in progress for search " + d.run.search + "." }));
       if (!d.searches.length) { root.appendChild(h("p", { class: "sd-o-text sd-muted", id: "research-empty", text: "No search is waiting for LinkedIn research." })); return; }
-      d.searches.forEach(function (s) {
-        var fid = "research-" + s.id;
-        var fields = [["name", "Name", "text", true], ["linkedin", "LinkedIn URL", "url", true], ["company", "Current company"], ["title", "Current title"], ["location", "Location (city, country)"],
-          ["years", "Years of experience"], ["dutch", "Dutch evidence"], ["employment", "Employment type (employee, freelance, own company…)"], ["skills", "Skills"], ["notes", "Notes (experience, dates)"]];
-        var inputs = {};
-        var form = h("form", { class: "sd-o-stack-s", id: fid + "-form", "data-search": s.id, "aria-label": "Add candidate to " + s.title });
-        var grid = h("div", { class: "sd-s-grid" });
-        fields.forEach(function (fd) {
-          var inp = fd[0] === "notes" || fd[0] === "skills"
-            ? h("textarea", { class: "sd-k-textarea", name: fd[0], id: fid + "-" + fd[0], rows: "3" })
-            : h("input", { class: "sd-input sd-s-input", type: fd[2] || "text", name: fd[0], id: fid + "-" + fd[0], required: !!fd[3], autocomplete: "off" });
-          inputs[fd[0]] = inp;
-          grid.appendChild(h("div", { class: "sd-s-field" }, h("label", { for: inp.id, class: "sd-o-label", text: fd[1] + (fd[3] ? " (required)" : "") }), inp));
-        });
-        var source = h("input", { type: "hidden", name: "source", value: "LinkedIn" });
-        var result = h("div", { id: fid + "-result", role: "status", "aria-live": "polite" });
-        var add = h("button", { type: "submit", class: "sd-btn sd-btn-on", id: fid + "-add", text: "Add candidate" });
-        form.appendChild(grid); form.appendChild(source); form.appendChild(h("div", { class: "sd-o-wrap" }, add)); form.appendChild(result);
-        form.addEventListener("submit", function (e) {
-          e.preventDefault();
-          add.disabled = true; clear(result);
-          var body = { id: s.id, source: "linkedin" };
-          Object.keys(inputs).forEach(function (k) { body[k] = inputs[k].value; });
-          api("/api/sourcing/research/add", { method: "POST", body: body }).then(function (v) {
-            result.appendChild(sBanner("ok", v.message || "Added."));
-            Object.keys(inputs).forEach(function (k) { inputs[k].value = ""; });
-            known.appendChild(h("li", { text: body.name + " · " + body.linkedin }));
-          }, function (err) { result.appendChild(sBanner("error", err.message)); }).then(function () { add.disabled = false; });
-        });
-        var known = h("ul", { class: "sd-s-known", id: fid + "-known" }, s.known.map(function (k) { return h("li", { text: k.name + " · " + (k.linkedin || "no LinkedIn") + " · " + k.status }); }));
-        var done = h("button", { type: "button", class: "sd-btn", id: fid + "-done", text: "Research done", onclick: function () {
-          done.disabled = true;
-          api("/api/sourcing/research/done", { method: "POST", body: { id: s.id } }).then(load, function (err) { result.appendChild(sBanner("error", err.message)); done.disabled = false; });
-        } });
-        root.appendChild(h("section", { class: "sd-card sd-o-pad sd-o-stack-s", id: fid, "aria-labelledby": fid + "-h" },
-          h("div", { class: "sd-o-between" }, h("h2", { class: "sd-o-h2", id: fid + "-h", text: s.title + " · " + s.company }), done),
-          h("p", { class: "sd-o-small sd-muted", text: (s.project ? "Atlas job: " + s.project.name + " · " : "") + (s.contract === "freelance" ? "Freelance" : "Permanent") + " · search " + s.id + " · created " + sDate(s.createdAt) }),
-          s.jobUrl ? h("p", { class: "sd-o-small" }, "Job ad: ", h("a", { href: safeHref(s.jobUrl), target: "_blank", rel: "noopener", text: s.jobUrl })) : null,
-          h("h3", { class: "sd-o-strong", text: "Rules" }), h("ul", { class: "sd-s-rules", id: fid + "-rules" }, s.rules.map(function (r) { return h("li", { text: r }); })),
-          h("h3", { class: "sd-o-strong", text: "Brief" }),
-          h("ul", { class: "sd-s-rules" }, [["Search titles", s.brief.titles.join(", ")], ["Keywords", s.brief.keywords.join(", ")], ["Nice-to-haves", s.brief.niceToHaves.join(", ")],
-            ["Languages", s.brief.languages.join(", ")], ["Seniority", s.brief.seniority], ["Office", (s.office || s.brief.officeCity || "unknown") + " · within " + s.distanceKm + " km"], ["Clients (hold back)", s.clients.join(", ")]]
-            .filter(function (r) { return r[1]; }).map(function (r) { return h("li", { text: r[0] + ": " + r[1] }); })),
-          h("details", null, h("summary", { class: "sd-o-strong", text: "Already found or excluded (" + s.known.length + "): do not add these again" }), known),
-          h("h3", { class: "sd-o-strong", text: "Add candidate" }), form));
+      d.searches.forEach(function (s) { root.appendChild(searchCard(s, d.budget)); });
+    }
+    function searchCard(s, budget) {
+      var fid = "research-" + s.id;
+      var result = h("div", { id: fid + "-result", role: "status", "aria-live": "polite" });
+      function fail(btn) { return function (err) { clear(result); result.appendChild(sBanner("error", err.message)); if (btn) btn.disabled = false; }; }
+      var startBtn = h("button", { type: "button", class: "sd-btn", id: fid + "-start", text: "Start research", disabled: s.linkedin.state === "running", onclick: function () {
+        startBtn.disabled = true;
+        api("/api/sourcing/research/start", { method: "POST", body: { id: s.id } }).then(render, fail(startBtn));
+      } });
+      var done = h("button", { type: "button", class: "sd-btn", id: fid + "-done", text: "Research done", onclick: function () {
+        done.disabled = true;
+        api("/api/sourcing/research/done", { method: "POST", body: { id: s.id } }).then(load, fail(done));
+      } });
+      var card = h("section", { class: "sd-card sd-o-pad sd-o-stack-s", id: fid, "aria-labelledby": fid + "-h", "data-search": s.id },
+        h("div", { class: "sd-o-between" }, h("h2", { class: "sd-o-h2", id: fid + "-h", text: s.title + " · " + s.company }), h("div", { class: "sd-o-wrap" }, startBtn, done)),
+        h("p", { class: "sd-o-small sd-muted", text: (s.project ? "Atlas job: " + s.project.name + " · " : "") + (s.contract === "freelance" ? "Freelance" : "Permanent") + " · search " + s.id + " · created " + sDate(s.createdAt) }),
+        h("p", { class: "sd-o-text sd-o-strong", id: fid + "-progress", text: s.progress.text }),
+        h("p", { class: "sd-o-text", id: fid + "-verification", text: s.verification.text + " · LinkedIn research: " + s.linkedin.text }),
+        s.jobUrl ? h("p", { class: "sd-o-small" }, "Job ad: ", h("a", { href: safeHref(s.jobUrl), target: "_blank", rel: "noopener", text: s.jobUrl })) : null,
+        result,
+        h("h3", { class: "sd-o-strong", text: "Rules" }), h("ul", { class: "sd-s-rules", id: fid + "-rules" }, s.rules.map(function (r) { return h("li", { text: r }); })),
+        h("h3", { class: "sd-o-strong", text: "Brief" }),
+        h("ul", { class: "sd-s-rules" }, [["Search titles", s.brief.titles.join(", ")], ["Keywords", s.brief.keywords.join(", ")], ["Nice-to-haves", s.brief.niceToHaves.join(", ")],
+          ["Languages", s.brief.languages.join(", ")], ["Seniority", s.brief.seniority], ["Office", (s.office || s.brief.officeCity || "unknown") + " · within " + s.distanceKm + " km"], ["Clients (hold back)", s.clients.join(", ")]]
+          .filter(function (r) { return r[1]; }).map(function (r) { return h("li", { text: r[0] + ": " + r[1] }); })));
+      // 1) verify
+      card.appendChild(h("h3", { class: "sd-o-strong", id: fid + "-verify-h", text: "1. Verify on LinkedIn (" + s.verify.length + " to check, highest score first)" }));
+      if (!s.verify.length) card.appendChild(h("p", { class: "sd-o-small sd-muted", text: "Everyone on the shortlist is verified." }));
+      s.verify.forEach(function (c) { card.appendChild(verifyForm(s, c, result, budget)); });
+      // 2) discover
+      card.appendChild(h("h3", { class: "sd-o-strong", text: "2. Find new people on LinkedIn" }));
+      if (s.targetReached) card.appendChild(h("p", { class: "sd-o-text", id: fid + "-target", text: "Target reached (" + s.needed + " needed): no new people for this search. Finish the verification above." }));
+      else card.appendChild(addForm(s, result, budget));
+      var known = h("ul", { class: "sd-s-known", id: fid + "-known" }, s.known.map(function (k) { return h("li", { text: k.name + " · " + (k.linkedin || "no LinkedIn") + " · " + k.reason }); }));
+      card.appendChild(h("details", null, h("summary", { class: "sd-o-strong", text: "Already known (" + s.known.length + "): skip these people" }), known));
+      return card;
+    }
+    function verifyForm(s, c, result, budget) {
+      var fid = "research-" + s.id + "-" + c.id;
+      var fields = [["linkedin", "LinkedIn URL (found / confirmed)", "url", c.linkedin], ["title", "Current title", "text", c.title], ["company", "Current company", "text", c.company],
+        ["start", "Start date at current company (YYYY-MM)", "text", ""], ["location", "Location (city, country)", "text", c.location], ["years", "Relevant years (from the job dates)", "number", ""],
+        ["dutch", "Dutch evidence", "text", ""], ["skills", "Skills for this job", "text", ""], ["notes", "Notes", "text", ""]];
+      var inputs = {};
+      var grid = h("div", { class: "sd-s-grid" });
+      fields.forEach(function (fd) {
+        var inp = textInput(fd[0], fd[2]);
+        inp.value = fd[3] || "";
+        inputs[fd[0]] = inp;
+        grid.appendChild(labelled(fid + "-" + fd[0], fd[1], inp));
       });
+      var emp = h("select", { class: "sd-k-select", name: "employment" }, [["", "— employment type —"], ["permanent", "permanent (employee)"], ["freelance", "freelance / self-employed"], ["unclear", "unclear"]].map(function (o) { return h("option", { value: o[0], text: o[1] }); }));
+      grid.appendChild(labelled(fid + "-employment", "Employment type", emp));
+      var nf = h("input", { type: "checkbox", name: "notFound", id: fid + "-notfound" });
+      var save = h("button", { type: "submit", class: "sd-btn sd-btn-on", id: fid + "-save", text: "Save check", disabled: !!budget.used });
+      var form = h("form", { class: "sd-o-stack-s sd-s-verify", id: fid + "-verify", "data-candidate": c.id, "aria-label": "Verify " + c.name },
+        h("p", { class: "sd-o-strong", text: c.name + " · " + (c.score === null ? "not scored" : c.score + "/100") + " · from " + (c.source === "atlas" ? "Atlas" : "Prospeo") + (c.linkedin ? "" : " · no LinkedIn URL yet") }),
+        (c.unverified && c.unverified.length ? h("p", { class: "sd-o-small", id: fid + "-unverified", text: "Unverified – check on LinkedIn: " + c.unverified.join(", ") + " (put the evidence in Skills / Notes / years; clearly absent = excluded)" }) : null),
+        grid, h("label", { class: "sd-o-wrap-xs sd-o-small", for: nf.id }, nf, "Profile not found"), h("div", { class: "sd-o-wrap" }, save));
+      form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        save.disabled = true;
+        var body = { id: s.id, candidate: c.id, employment: emp.value, notFound: nf.checked };
+        Object.keys(inputs).forEach(function (k) { body[k] = inputs[k].value; });
+        api("/api/sourcing/research/verify", { method: "POST", body: body }).then(function (v) {
+          flash = v.message || "Saved."; load();
+        }, function (err) { clear(result); result.appendChild(sBanner("error", err.message)); save.disabled = false; });
+      });
+      return form;
+    }
+    function addForm(s, result, budget) {
+      var fid = "research-" + s.id;
+      var fields = [["name", "Name", "text", true], ["linkedin", "LinkedIn URL", "url", true], ["company", "Current company"], ["title", "Current title"], ["location", "Location (city, country)"],
+        ["years", "Years of experience"], ["dutch", "Dutch evidence"], ["employment", "Employment type (employee, freelance, own company…)"], ["skills", "Skills"], ["notes", "Notes (experience, dates)"]];
+      var inputs = {};
+      var form = h("form", { class: "sd-o-stack-s", id: fid + "-form", "data-search": s.id, "aria-label": "Add candidate to " + s.title });
+      var grid = h("div", { class: "sd-s-grid" });
+      fields.forEach(function (fd) {
+        var inp = fd[0] === "notes" || fd[0] === "skills"
+          ? h("textarea", { class: "sd-k-textarea", name: fd[0], rows: "3" })
+          : textInput(fd[0], fd[2], fd[3]);
+        inputs[fd[0]] = inp;
+        grid.appendChild(labelled(fid + "-" + fd[0], fd[1] + (fd[3] ? " (required)" : ""), inp));
+      });
+      var add = h("button", { type: "submit", class: "sd-btn sd-btn-on", id: fid + "-add", text: "Add candidate", disabled: !!budget.used });
+      form.appendChild(grid); form.appendChild(h("input", { type: "hidden", name: "source", value: "LinkedIn" })); form.appendChild(h("div", { class: "sd-o-wrap" }, add));
+      form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        add.disabled = true;
+        var body = { id: s.id, source: "linkedin" };
+        Object.keys(inputs).forEach(function (k) { body[k] = inputs[k].value; });
+        api("/api/sourcing/research/add", { method: "POST", body: body }).then(function (v) {
+          flash = v.message || "Added."; load();
+        }, function (err) { clear(result); result.appendChild(sBanner("error", err.message)); add.disabled = false; });
+      });
+      return form;
     }
     load();
   }
@@ -975,11 +1089,14 @@
       var dist = sInput("distanceKm", s.distanceKm, { type: "number", min: "5", max: "300" });
       var eur = sInput("maxClaudeEur", s.maxClaudeEur, { type: "number", min: "0.1", max: "20", step: "0.1" });
       var cred = sInput("maxProspeoCredits", s.maxProspeoCredits, { type: "number", min: "1", max: "40" });
+      var minScore = sInput("minScore", s.minScore, { type: "number", min: "0", max: "100" });
+      var liLimit = sInput("linkedinDailyLimit", s.linkedinDailyLimit, { type: "number", min: "1", max: "1000" });
       var msg = h("div");
       var save = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Save settings" });
       save.addEventListener("click", function () {
         save.disabled = true; clear(msg);
-        api("/api/sourcing/settings", { method: "POST", body: { clients: sLines(clients.value), distanceKm: Number(dist.value), maxClaudeEur: Number(eur.value), maxProspeoCredits: Number(cred.value) } })
+        api("/api/sourcing/settings", { method: "POST", body: { clients: sLines(clients.value), distanceKm: Number(dist.value), maxClaudeEur: Number(eur.value), maxProspeoCredits: Number(cred.value),
+          minScore: Number(minScore.value), linkedinDailyLimit: Number(liLimit.value) } })
           .then(function () { msg.appendChild(sBanner("ok", "Saved.")); }, function (e) { msg.appendChild(sBanner("error", e.message)); }).then(function () { save.disabled = false; });
       });
       root.appendChild(sHead("Sourcing settings", "Applies to new searches."));
@@ -987,7 +1104,9 @@
       if (sw) root.appendChild(sw);
       root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
         sField("SwooScale clients (one per line): their employees are held back", clients),
-        h("div", { class: "sd-s-grid" }, sField("Default distance limit (km)", dist), sField("Max Claude spend per search (€)", eur), sField("Max Prospeo search credits per search", cred, "1 credit = one page of 25 people. Phone reveals (≈10 credits) only happen on Approve.")),
+        h("div", { class: "sd-s-grid" }, sField("Default distance limit (km)", dist), sField("Max Claude spend per search (€)", eur), sField("Max Prospeo search credits per search", cred, "1 credit = one page of 25 people. Phone reveals (≈10 credits) only happen on Approve."),
+          sField("Minimum score to qualify (0-100)", minScore, "Below it a person is excluded and does not count towards Candidates needed."),
+          sField("LinkedIn profiles per day (research task)", liLimit, "When reached, the LinkedIn run stops; the next run continues.")),
         h("div", { class: "sd-o-wrap" }, save), msg));
       if (atlasOn) root.appendChild(indexCard());
     }, function (e) { root.appendChild(sBanner("error", e.message)); });

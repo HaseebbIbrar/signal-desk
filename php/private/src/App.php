@@ -318,10 +318,13 @@ final class App
                 'sourcing/fetch' => $this->sourcing($user['email'])->fetchJob($body['url'] ?? null),
                 'sourcing/brief' => (function () use ($body, $user) {
                     $this->limiter()->hit($user['email'], 'brief');
-                    return $this->sourcing($user['email'])->createBrief($body['jobUrl'] ?? null, $body['jobText'] ?? null);
+                    return $this->sourcing($user['email'])->createBrief($body['jobUrl'] ?? null, $body['jobText'] ?? null, $body['needed'] ?? null);
                 })(),
                 'sourcing/save' => $this->sourcing($user['email'])->save(self::str($body['id'] ?? '', 40), $body),
-                'sourcing/start' => $this->sourcing($user['email'])->start(self::str($body['id'] ?? '', 40)),
+                'sourcing/start' => (function () use ($body, $user) {
+                    @set_time_limit(60);
+                    return $this->sourcing($user['email'])->start(self::str($body['id'] ?? '', 40));
+                })(),
                 'sourcing/step' => (function () use ($body, $user) {
                     @set_time_limit(120);
                     return $this->sourcing($user['email'])->step(self::str($body['id'] ?? '', 40));
@@ -340,6 +343,17 @@ final class App
                     return $this->sourcing($user['email'])->addResearch(self::str($body['id'] ?? '', 40), $body);
                 })(),
                 'sourcing/research/done' => $this->sourcing($user['email'])->researchDone(self::str($body['id'] ?? '', 40)),
+                'sourcing/research/start' => $this->sourcing($user['email'])->researchStart(self::str($body['id'] ?? '', 40)),
+                'sourcing/research/verify' => (function () use ($body, $user) {
+                    $this->limiter()->hit($user['email'], 'verify');
+                    @set_time_limit(120);
+                    return $this->sourcing($user['email'])->verify(self::str($body['id'] ?? '', 40), self::str($body['candidate'] ?? '', 12), $body);
+                })(),
+                'sourcing/research/budget' => $this->sourcing($user['email'])->saveBudget($body['opened'] ?? null),
+                'sourcing/linkedin' => (function () use ($body, $user) {
+                    $this->limiter()->hit($user['email'], 'linkedin');
+                    return $this->sourcing($user['email'])->startLinkedIn(self::str($body['id'] ?? '', 40));
+                })(),
                 'sourcing/publish' => ['file' => $this->sourcing($user['email'])->publish(self::str($body['id'] ?? '', 40))],
                 'sourcing/settings' => ['settings' => $this->sourcing($user['email'])->saveSettings($body)],
                 'approve' => $s->approve($row, $job, $user),
