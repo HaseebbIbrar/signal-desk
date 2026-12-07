@@ -635,7 +635,6 @@
     if (!sw.prospeo) off.push("Prospeo is off: only the Atlas pool is searched.");
     if (!sw.writes) off.push("Approve → Atlas is in preview mode (SOURCING_WRITES " + (sw.sourcingWrites ? "on" : "off") + ", ATLAS_WRITES " + (sw.atlasWrites ? "on" : "off") + "): nothing is revealed or written.");
     if (!sw.sharepoint) off.push("SharePoint saving is off (SOURCING_SHAREPOINT): the Excel file is a download.");
-    if (sw.linkedinTask === false) off.push("LinkedIn task not set up (LINKEDIN_TASK_ID / LINKEDIN_TASK_TOKEN): Start search does not start it; its own hourly schedule still picks searches up.");
     return off.length ? sBanner("warn", off.join("\n")) : null;
   }
 

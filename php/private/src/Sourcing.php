@@ -310,6 +310,8 @@ final class Sourcing
     public const NO_KNOWN = ['li' => [], 'nc' => [], 'em' => [], 'id' => [], 'list' => [], 'earlier' => 0, 'atlas' => 0, 'built' => false];
     public const QUALIFIED = ['shortlist', 'reserve', 'approved'];
     public const RUN_HOURS = 3;
+    /** No task trigger in config.php: not an error, the LinkedIn routine's own schedule picks the search up. */
+    public const SCHEDULED = 'LinkedIn research picks this up within ~5 min (weekdays 09:00–18:00)';
     public const UNVERIFIED = 'Unverified – check on LinkedIn';
     public const UNVERIFIED_PENALTY = 5; // score points per unverified must-have
     public const UNVERIFIED_MAX = 15;
@@ -1735,7 +1737,7 @@ TXT;
             'running' => 'Running since ' . $since,
             'done' => 'Done',
             'not_started' => 'Not started (' . $reason . ')',
-            default => 'Waiting' . ($reason !== '' ? ' (' . $reason . ')' : ''),
+            default => $reason === self::SCHEDULED ? 'Waiting – ' . $reason : 'Waiting' . ($reason !== '' ? ' (' . $reason . ')' : ''),
         };
         return ['state' => $state, 'text' => $text, 'since' => $since, 'sessionUrl' => $state === 'running' ? $r['sessionUrl'] : null, 'reason' => $reason];
     }
@@ -1759,7 +1761,7 @@ TXT;
             };
             if (empty($s['research']['waiting'])) return ['fired' => false, 'state' => 'off', 'reason' => 'LinkedIn research is off for this search'];
             if (!in_array($s['status'], ['running', 'linkedin'], true)) return ['fired' => false, 'state' => (string) $s['research']['state'], 'reason' => 'this search is not waiting for LinkedIn research'];
-            if (!$this->task->configured()) return $set('not_started', 'LinkedIn task not set up: LINKEDIN_TASK_ID / LINKEDIN_TASK_TOKEN missing in config.php');
+            if (!$this->task->configured()) return $set('waiting', self::SCHEDULED);
             $now = ($this->now)();
             if (!self::workingHours($now)) return $set('waiting', 'outside working hours');
             if ($run = $this->runInProgress()) return $set('waiting', ($run['search'] ?? '') === $id ? 'already being researched' : 'another search is being researched');
