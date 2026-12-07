@@ -74,17 +74,18 @@ test('sourcing target: "Candidates needed" (5-200, default 50, editable in the b
     // LinkedIn discovery stops at N (verification still to do)
     throws(fn () => $s->addResearch($id, ['name' => 'New Person', 'linkedin' => 'https://www.linkedin.com/in/new-person', 'location' => 'Gent']), AppError::class, 'Target reached');
     eq(true, $s->researchQueue()['searches'][0]['targetReached']);
-    // Excel: Candidates = the 10, Reserve sheet = the other 15
+    // Excel: Ready for JP (nobody verified yet) first, Candidates = the 10, Reserve sheet = the other 15
     $x = $s->excel($id)['bytes'];
     $sheet = function (int $n) use ($x): string {
         $a = strpos($x, "xl/worksheets/sheet$n.xml<?xml");
         $b = strpos($x, "PK\x03\x04", $a);
         return substr($x, $a, $b === false ? null : $b - $a);
     };
-    eq(10, substr_count($sheet(1), '<row ') - 1);
-    eq(15, substr_count($sheet(2), '<row ') - 1);
-    ok(!str_contains($sheet(1), '>' . $st['reserve'][0] . '<'), 'a reserve person is not in the Candidates sheet');
-    ok(str_contains($sheet(2), '>' . $st['reserve'][0] . '<'), 'but in the Reserve sheet');
+    eq(0, substr_count($sheet(1), '<row ') - 1, 'Ready for JP: nobody verified on LinkedIn yet');
+    eq(10, substr_count($sheet(2), '<row ') - 1);
+    eq(15, substr_count($sheet(3), '<row ') - 1);
+    ok(!str_contains($sheet(2), '>' . $st['reserve'][0] . '<'), 'a reserve person is not in the Candidates sheet');
+    ok(str_contains($sheet(3), '>' . $st['reserve'][0] . '<'), 'but in the Reserve sheet');
     ok(str_contains($x, '<sheet name="Reserve"'), 'Reserve sheet');
 });
 
@@ -208,7 +209,7 @@ test('sourcing LinkedIn trigger: Start search fires the task once in working hou
     eq('Waiting (another search is being researched)', $s->view($id2)['search']['linkedin']['text']);
     $r = $s->startLinkedIn($id2);
     eq(1, count($task->calls));
-    eq('LinkedIn research not started: another search is being researched', $r['message']);
+    eq('LinkedIn research: Waiting (another search is being researched)', $r['message']);
     // the run finishes ("Research done" on the first search): the waiting search starts the task once more
     $s->researchDone($id);
     eq(2, count($task->calls));
@@ -310,7 +311,7 @@ test('sourcing done state: "Done" only when N is reached and every shortlisted p
     ok(str_starts_with($q['searches'][0]['linkedin']['text'], 'Waiting (daily LinkedIn profile budget used up (100 of 100)'), $q['searches'][0]['linkedin']['text']);
     throws(fn () => $s->verify($id, $q['searches'][0]['verify'][0]['id'], ['notFound' => true]), AppError::class, 'Daily LinkedIn profile budget used up');
     $r = $s->startLinkedIn($id);
-    eq('LinkedIn research not started: daily LinkedIn profile budget used up', $r['message']);
+    eq('LinkedIn research: Waiting (daily LinkedIn profile budget used up)', $r['message']);
     eq(1, count($task->calls));
     // next day: the budget is new, the next run resumes the same search
     $s->now = fn () => t_mon(10, 8);

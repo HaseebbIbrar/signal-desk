@@ -198,6 +198,12 @@ final class SourcingRules
 final class SourcingStore
 {
     public const KEEP_DAYS = 365;
+    public const GONE = 'This search no longer exists.';
+    /** A read that fails while the file is there (being replaced by another request, slow network storage) is retried. */
+    public const READ_TRIES = 8;
+    public static int $retryMs = 150;
+    /** Tests: called before each retry (file, try number). */
+    public static ?\Closure $onRetry = null;
 
     public function __construct(public readonly string $dir) {}
 
@@ -209,9 +215,27 @@ final class SourcingStore
 
     public function get(string $id): array
     {
-        $s = JsonStore::read($this->file($id), null);
-        if (!is_array($s)) throw new NotFoundError('This search no longer exists.');
-        return self::upgrade($s);
+        return self::upgrade($this->readRetry($this->file($id)));
+    }
+
+    /**
+     * The search's data. A failed read is retried (up to READ_TRIES): another request may be replacing the file at that moment.
+     * Still unreadable while the file is there = SEARCH_BUSY (try again), never "no longer exists" (that stopped running searches).
+     */
+    private function readRetry(string $file): array
+    {
+        for ($try = 1; ; $try++) {
+            clearstatcache(true, $file);
+            $s = JsonStore::read($file, null);
+            if (is_array($s)) return $s;
+            if ($try >= self::READ_TRIES) {
+                clearstatcache(true, $file);
+                if (is_file($file)) throw new AppError(503, 'SEARCH_BUSY', 'The search could not be read just now. Try again in a moment.');
+                throw new NotFoundError(self::GONE);
+            }
+            if (self::$onRetry) (self::$onRetry)($file, $try);
+            usleep(self::$retryMs * 1000);
+        }
     }
 
     /** Searches saved by the first version (before the target number, the known list and LinkedIn verification) get the new keys. */
@@ -236,9 +260,10 @@ final class SourcingStore
     public function update(string $id, callable $fn): array
     {
         $file = $this->file($id);
-        $s = JsonStore::update($file, null, function ($s) use ($fn) {
-            if (!is_array($s)) throw new NotFoundError('This search no longer exists.');
-            return $fn(self::upgrade($s));
+        $s = JsonStore::locked($file . '.lock', function () use ($file, $fn) {
+            $new = $fn(self::upgrade($this->readRetry($file)));
+            JsonStore::write($file, $new);
+            return $new;
         });
         $this->index($s);
         return $s;
@@ -303,13 +328,16 @@ final class Sourcing
     public const MAX_RAW = 600;
     public const PROSPEO_PAGE = 25;
     public const SCORE_BATCH = 20;
-    public const ATLAS_POOL_MAX = 40;
+    public const ATLAS_POOL_MAX = 120;
     public const ATLAS_READS_PER_STEP = 20;
     public const DEFAULTS = ['clients' => ['Beaulieu', 'ML6'], 'distanceKm' => 120, 'maxClaudeEur' => 1.0, 'maxProspeoCredits' => 8, 'minScore' => 60, 'linkedinDailyLimit' => 100, 'needed' => 50];
     /** The "already known" list of a search (Part B): match keys -> reason, plus the names + URLs shown on the research page. */
     public const NO_KNOWN = ['li' => [], 'nc' => [], 'em' => [], 'id' => [], 'list' => [], 'earlier' => 0, 'atlas' => 0, 'built' => false];
     public const QUALIFIED = ['shortlist', 'reserve', 'approved'];
     public const RUN_HOURS = 3;
+    /** "Ready for JP": open flags that still need a LinkedIn check (a "confirm on call" note may stay). */
+    public const OPEN_FLAG = '~unverified|check on linkedin~i';
+    public const RESUMED = 'Resumed: it had stopped with "This search no longer exists." (a storage read failed for a moment while the search was there)';
     /** No task trigger in config.php: not an error, the LinkedIn routine's own schedule picks the search up. */
     public const SCHEDULED = 'LinkedIn research picks this up within ~5 min (weekdays 09:00–18:00)';
     public const UNVERIFIED = 'Unverified – check on LinkedIn';
@@ -353,6 +381,7 @@ final class Sourcing
     /** Ids of the searches that are still running (for the cron). */
     public function running(): array
     {
+        $this->resumeLost();
         return array_values(array_map(fn ($r) => $r['id'], array_filter($this->store->all(($this->now)()), fn ($r) => $r['status'] === 'running')));
     }
 
@@ -653,6 +682,15 @@ TXT;
             try {
                 $this->advance($s);
             } catch (AppError $e) {
+                if ($e->errCode === 'SEARCH_BUSY' || ($e instanceof NotFoundError && $e->getMessage() === SourcingStore::GONE && $this->store->exists($id))) {
+                    // the search file could not be read for a moment (another request was saving it): not a reason to stop,
+                    // the next step (browser or cron) carries on from the same phase
+                    try {
+                        $this->store->update($id, function ($s) { $this->log($s, 'Storage read failed for a moment: carried on with the next step'); return $s; });
+                    } catch (\Throwable) {
+                    }
+                    return $this->view($id);
+                }
                 // stop cleanly on a hard error (no credits, budget, key refused); what was found so far stays
                 $msg = $e->getMessage();
                 $this->store->update($id, function ($s) use ($msg, $e) {
@@ -711,6 +749,7 @@ TXT;
                         $k = $s['known'];
                         $kn = count(array_filter($s['candidates'], fn ($c) => !empty($c['known'])));
                         $this->log($s, "Excluded as already known: $kn (earlier searches {$k['earlier']}, in Atlas job {$k['atlas']})");
+                        foreach (['atlas' => 'Atlas', 'prospeo' => 'Prospeo'] as $src => $name) $this->log($s, self::funnel($s, $src, "$name funnel (final)"));
                     }
                     $this->finishState($s);
                     return $s;
@@ -857,16 +896,19 @@ TXT;
             $todo = [];
             $note = 'Atlas pool: not connected';
             if ($this->pool && ($idx = $this->pool->index())) {
-                $sw = $this->pool->map()['seniorityWords'] ?? [];
-                $terms = array_values(array_unique(array_filter(array_map(fn ($t) => ListMap::normaliseTitle((string) $t, $sw), $s['brief']['titles']))));
+                $terms = self::atlasTerms($s['brief'], $this->pool->map()['seniorityWords'] ?? []);
                 $hits = TitleIndex::matching($idx->entries, $terms);
-                $todo = array_slice(array_map(fn ($e) => (string) $e['personId'], $hits), 0, self::ATLAS_POOL_MAX);
-                $note = 'Atlas pool: ' . count($hits) . ' matching titles' . (count($hits) > count($todo) ? ', reading the newest ' . count($todo) : '');
+                [$todo, $knownSkipped] = self::atlasPick($hits, $s['known'], self::ATLAS_POOL_MAX);
+                $note = 'Atlas pool: ' . count($idx->entries) . ' people in the title index; search terms: ' . ($terms ? implode(', ', $terms) : '(none: add search titles to the brief)')
+                    . '; ' . count($hits) . ' with a matching title; ' . $knownSkipped . ' already known (skipped before reading); reading ' . count($todo)
+                    . (count($hits) - $knownSkipped > count($todo) ? ' (the newest; max ' . self::ATLAS_POOL_MAX . ')' : '');
+                $funnel = ['index' => count($idx->entries), 'matched' => count($hits), 'known' => $knownSkipped, 'read' => count($todo)];
             } elseif ($this->pool) {
                 $note = 'Atlas pool: title index not built yet (skipped)';
             }
-            $this->store->update($id, function ($s) use ($todo, $note) {
+            $this->store->update($id, function ($s) use ($todo, $note, &$funnel) {
                 $s['progress']['atlasTodo'] = $todo;
+                $s['progress']['atlasFunnel'] = $funnel ?? null;
                 $this->log($s, $note);
                 if (!$todo) { $s['progress']['atlasDone'] = true; $s['phase'] = 'score'; }
                 return $s;
@@ -904,7 +946,11 @@ TXT;
             $added = self::merge($s, $people);
             $this->applyRules($s);
             $this->log($s, 'Atlas pool: read ' . count($batch) . " people, $added new");
-            if (!$s['progress']['atlasTodo']) { $s['progress']['atlasDone'] = true; $s['phase'] = 'score'; }
+            if (!$s['progress']['atlasTodo']) {
+                $s['progress']['atlasDone'] = true;
+                $s['phase'] = 'score';
+                $this->log($s, self::funnel($s, 'atlas', 'Atlas funnel after the rules (before scoring)'));
+            }
             return $s;
         });
     }
@@ -1365,6 +1411,7 @@ TXT;
         if (str_starts_with($why, 'Already ')) return 'Already known (earlier search or Atlas job)';
         if (preg_match('~^Score \d+ below the minimum \((\d+)\)~', $why, $m)) return "Score below the minimum ({$m[1]})";
         if (str_starts_with($why, 'Held back')) return 'Works at a client (held back)';
+        if (str_starts_with($why, 'Not scored')) return 'Not scored (Claude budget)';
         return trim((string) preg_replace('~\s*\((?:"[^"]*"|[^)]*)\)~u', '', $why)) ?: 'Other';
     }
 
@@ -1378,6 +1425,10 @@ TXT;
     public function view(string $id): array
     {
         $s = $this->store->get($id);
+        if (self::lost($s)) {
+            $this->resume($id);
+            $s = $this->store->get($id);
+        }
         $rank = fn ($c) => $c['score'] ?? -1;
         $cands = $s['candidates'];
         usort($cands, fn ($a, $b) => [$rank($b), $a['name']] <=> [$rank($a), $b['name']]);
@@ -1389,7 +1440,7 @@ TXT;
                 'employment' => SourcingRules::EMPLOYMENT_LABELS[$c['employment']] ?? 'Unclear', 'flags' => $c['flags'], 'mustHaves' => $c['mustHaves'], 'status' => $c['status'],
                 'why' => $c['why'], 'phone' => $c['status'] === 'approved' ? $c['phone'] : null, 'email' => $c['status'] === 'approved' ? $c['email'] : null,
                 'push' => $c['push'] ? ['state' => $c['push']['state'], 'error' => $c['push']['error'] ?? null, 'steps' => $c['push']['steps'] ?? []] : null,
-                'linkedinStatus' => self::liStatus($c), 'changes' => $c['changes'], 'known' => !empty($c['known'])];
+                'linkedinStatus' => self::liStatus($c), 'changes' => $c['changes'], 'known' => !empty($c['known']), 'ready' => self::ready($c)];
         }
         $langs = array_values(array_unique(array_filter(array_map(fn ($l) => SourcingRules::language((string) $l), $s['brief']['languages']))));
         foreach ($s['brief']['mustHaves'] as $m) if ($m['check'] === 'language' && ($l = SourcingRules::language($m['text']))) $langs[] = $l;
@@ -1398,10 +1449,144 @@ TXT;
             'jobUrl' => $s['jobUrl'], 'contract' => $s['contract'], 'project' => $s['project'], 'brief' => $s['brief'], 'distanceKm' => $s['distanceKm'],
             'office' => $s['office'], 'limits' => $s['limits'], 'usage' => $s['usage'], 'clients' => $s['clients'], 'log' => $s['progress']['log'],
             'counts' => SourcingStore::counts($s), 'research' => $s['research'], 'file' => $s['file'], 'error' => $s['error'], 'languages' => $langs,
-            'fileName' => $this->fileName($s), 'needed' => $s['needed'], 'minScore' => $s['minScore'], 'progress' => self::progress($s), 'label' => self::label($s),
-            'verification' => self::verification($s), 'linkedin' => $this->linkedinState($s),
+            'fileName' => $this->fileName($s), 'needed' => $s['needed'], 'minScore' => $s['minScore'], 'progress' => self::progress($s), 'label' => $this->label2($s, $li = $this->linkedinState($s)),
+            'verification' => self::verification($s), 'linkedin' => $li, 'ready' => count(array_filter($s['candidates'], fn ($c) => self::ready($c))),
             'known' => ['earlier' => $s['known']['earlier'], 'atlas' => $s['known']['atlas'], 'excluded' => count(array_filter($s['candidates'], fn ($c) => !empty($c['known'])))]],
             'candidates' => $out] + ['switches' => $this->status()];
+    }
+
+    /**
+     * "Ready for JP": on the shortlist (or approved), verified on LinkedIn, and no open "Unverified" / "check on LinkedIn" flag.
+     * Other flags (works at a client, "confirm on call" notes, freelance status unclear) may stay.
+     */
+    public static function ready(array $c): bool
+    {
+        if (!in_array($c['status'] ?? '', ['shortlist', 'approved'], true) || ($c['li']['status'] ?? '') !== 'verified') return false;
+        foreach ($c['flags'] ?? [] as $f) if (preg_match(self::OPEN_FLAG, (string) $f) && !preg_match('~confirm on call~i', (string) $f)) return false;
+        return true;
+    }
+
+    /** The status line, with the LinkedIn state as the one source of truth (a run in progress = "LinkedIn research running"). */
+    private function label2(array $s, array $li): string
+    {
+        if ($li['state'] === 'running' && in_array($s['status'], ['running', 'linkedin'], true)) return 'LinkedIn research running – ' . self::progress($s)['text'];
+        return self::label($s);
+    }
+
+    /** Stopped by the old read error while the search was there (Part 1 fix): resumed by the cron and when the page opens. */
+    public static function lost(array $s): bool
+    {
+        return ($s['status'] ?? '') === 'failed' && ($s['error'] ?? null) === SourcingStore::GONE;
+    }
+
+    /** @return string[] ids of the searches resumed */
+    public function resumeLost(): array
+    {
+        $ids = [];
+        foreach ($this->store->all(($this->now)()) as $row) {
+            if (($row['status'] ?? '') !== 'failed') continue;
+            try {
+                if (self::lost($this->store->get($row['id'])) && $this->resume($row['id'])) $ids[] = $row['id'];
+            } catch (AppError) {
+                continue;
+            }
+        }
+        return $ids;
+    }
+
+    private function resume(string $id): bool
+    {
+        $done = false;
+        $this->store->update($id, function ($s) use (&$done) {
+            if (!self::lost($s)) return $s;
+            $s['status'] = 'running';
+            $s['error'] = null;
+            if ($s['phase'] === 'done') $s['phase'] = 'finish';
+            $this->log($s, self::RESUMED);
+            $done = true;
+            return $s;
+        });
+        if ($done) Audit::event('sourcing_resumed', ['search' => $id]);
+        return $done;
+    }
+
+    /**
+     * Title-index search terms: the brief's search titles and job title, split on "/", "|", ",", ";", " - ", " or ", "&"
+     * ("Cloud Engineer / DevOps Engineer" -> cloud engineer, devops engineer; "Cloud/DevOps Engineer" -> cloud engineer,
+     * devops engineer), normalised like the index (seniority words dropped). One-word leftovers get the role noun of the group.
+     */
+    public static function atlasTerms(array $brief, array $seniorityWords = []): array
+    {
+        $out = [];
+        foreach (array_merge($brief['titles'] ?? [], [$brief['title'] ?? '']) as $t) {
+            $parts = array_values(array_filter(array_map('trim', preg_split('~\s*(?:/|\||,|;|\s[-–—]\s|\s+or\s+|\s+of\s+|\s+&\s+|\s+and\s+|\s+en\s+|\s+ou\s+)\s*~ui', (string) $t) ?: [])));
+            if (!$parts) continue;
+            $parts = array_values(array_filter(array_map(fn ($p) => ListMap::normaliseTitle($p, $seniorityWords), $parts)));
+            if (!$parts) continue;
+            $last = preg_split('~\s+~u', end($parts));
+            $noun = count($last) > 1 ? end($last) : '';
+            foreach ($parts as $n) {
+                if ($noun !== '' && count($parts) > 1 && !preg_match('~\s~u', $n)) $n .= ' ' . $noun; // "cloud" + "devops engineer" -> "cloud engineer"
+                if (mb_strlen($n) >= 3 && !in_array($n, $out, true)) $out[] = $n;
+            }
+        }
+        return array_slice($out, 0, 20);
+    }
+
+    /**
+     * The Atlas people to read: title matches (newest first) minus the people already known for this Atlas job (skipped before
+     * reading, so the read budget goes to new people). @return array{0:string[],1:int} ids, known skipped
+     */
+    public static function atlasPick(array $hits, array $known, int $max): array
+    {
+        $ids = [];
+        $skipped = 0;
+        foreach ($hits as $e) {
+            $pid = (string) ($e['personId'] ?? '');
+            if ($pid === '') continue;
+            if (isset($known['id'][$pid])) { $skipped++; continue; }
+            if (count($ids) < $max) $ids[] = $pid;
+        }
+        return [$ids, $skipped];
+    }
+
+    /**
+     * One source's funnel for the Notes: how many people were left before and after each rule, in rule order, e.g.
+     * "Atlas funnel: index 3171 → title match 57 → already known −9 → read 48 → outside Belgium −2 → 46 → … → qualified 12".
+     */
+    public static function funnel(array $s, string $source, string $label): string
+    {
+        $mine = array_values(array_filter($s['candidates'] ?? [], fn ($c) => in_array($source, $c['sources'] ?? [$c['source'] ?? ''], true)));
+        $parts = [];
+        $f = $source === 'atlas' ? ($s['progress']['atlasFunnel'] ?? null) : null;
+        if (is_array($f)) $parts[] = "title index {$f['index']} → matching title {$f['matched']} → already known (skipped) −{$f['known']} → read {$f['read']}";
+        $left = count($mine);
+        $parts[] = "profiles $left";
+        $order = ['~^Already known~', '~^Lives outside Belgium~', '~^Too far~', '~^Location~', '~(Freelancer|Self-employed|Interim|Founder|Own company|Employee).*search$~i',
+            '~^Works at a client~', '~^Missing must-have~', '~^Must-have not~', '~^Not scored~', '~^Score below~', '~^Rejected~'];
+        $by = [];
+        $pending = 0;
+        foreach ($mine as $c) {
+            $st = $c['status'] ?? 'pending';
+            if ($st === 'pending') { $pending++; continue; }
+            if (in_array($st, self::QUALIFIED, true)) continue;
+            $k = $st === 'rejected' ? 'Rejected by JP' : self::reasonKey((string) ($c['why'] ?? ''));
+            $by[$k] = ($by[$k] ?? 0) + 1;
+        }
+        $rank = function (string $k) use ($order): int {
+            foreach ($order as $i => $re) if (preg_match($re, $k)) return $i;
+            return count($order);
+        };
+        uksort($by, fn ($a, $b) => [$rank($a), $a] <=> [$rank($b), $b]);
+        foreach ($by as $k => $n) {
+            $left -= $n;
+            $parts[] = "$k −$n → $left";
+        }
+        if ($pending) $parts[] = "not scored yet $pending";
+        $q = array_filter($mine, fn ($c) => in_array($c['status'] ?? '', self::QUALIFIED, true));
+        $sl = count(array_filter($q, fn ($c) => in_array($c['status'], ['shortlist', 'approved'], true)));
+        $parts[] = 'qualified ' . count($q) . " (shortlist $sl, reserve " . (count($q) - $sl) . ')';
+        return "$label: " . implode(' → ', $parts);
     }
 
     /** LinkedIn status column: Verified <date> / Not found / Not verified. */
@@ -1732,14 +1917,25 @@ TXT;
             $reason = 'the last run ended without "Research done": the next run continues';
         }
         if ($state === 'done' && $s['status'] !== 'done') $state = 'waiting';
-        $since = $r['since'] ? self::brussels((int) strtotime((string) $r['since']))->format('H:i') : null;
+        $session = $r['sessionUrl'];
+        $sinceTs = $r['since'] ? (int) strtotime((string) $r['since']) : null;
+        // a run in progress for this search (the hourly watch-mode task or a trigger) is the source of truth
+        if ($state !== 'running' && in_array($s['status'], ['running', 'linkedin'], true) && ($run = $this->runInProgress()) && ($run['search'] ?? '') === $s['id']) {
+            $state = 'running';
+            $reason = '';
+            $sinceTs = (int) ($run['startedAt'] ?? 0) ?: null;
+            $session = $run['sessionUrl'] ?? null;
+        }
+        $since = $sinceTs ? self::brussels($sinceTs)->format('H:i') : null;
         $text = match ($state) {
             'running' => 'Running since ' . $since,
             'done' => 'Done',
             'not_started' => 'Not started (' . $reason . ')',
             default => $reason === self::SCHEDULED ? 'Waiting – ' . $reason : 'Waiting' . ($reason !== '' ? ' (' . $reason . ')' : ''),
         };
-        return ['state' => $state, 'text' => $text, 'since' => $since, 'sessionUrl' => $state === 'running' ? $r['sessionUrl'] : null, 'reason' => $reason];
+        $v = self::verification($s);
+        $banner = $state === 'running' ? "LinkedIn research running since $since – {$v['verified']} of {$v['shortlist']} verified" : null;
+        return ['state' => $state, 'text' => $text, 'since' => $since, 'sessionUrl' => $state === 'running' ? $session : null, 'reason' => $reason, 'banner' => $banner];
     }
 
     /**
@@ -1780,7 +1976,8 @@ TXT;
     public function startLinkedIn(string $id): array
     {
         $r = $this->fireLinkedIn($id, 'button');
-        return $this->view($id) + ['message' => $r['fired'] ? 'LinkedIn research started.' : 'LinkedIn research not started: ' . $r['reason']];
+        $v = $this->view($id);
+        return $v + ['message' => $r['fired'] ? 'LinkedIn research started.' : ($v['search']['linkedin']['state'] === 'running' ? null : 'LinkedIn research: ' . $v['search']['linkedin']['text'])];
     }
 
     /** Research page "Start research": the task (or JP) marks this search as being researched now. */
@@ -2084,9 +2281,11 @@ TXT;
         $s = $this->store->get($id);
         $v = $this->view($id);
         $cands = [self::COLUMNS];
+        $ready = [self::COLUMNS];
         $reserve = [self::COLUMNS];
         $excl = [['Name', 'LinkedIn', 'Reason']];
         foreach ($v['candidates'] as $c) {
+            if ($c['ready']) $ready[] = self::row($c);
             if (in_array($c['status'], ['shortlist', 'approved'], true)) $cands[] = self::row($c);
             elseif ($c['status'] === 'reserve') $reserve[] = self::row($c);
             elseif ($c['status'] !== 'pending') $excl[] = [$c['name'], $c['linkedin'], $c['why'] !== '' ? $c['why'] : ucfirst($c['status'])];
@@ -2106,6 +2305,7 @@ TXT;
             ['Searched (Prospeo titles)', implode(', ', $s['usage']['titles'] ?: $b['titles'])], ['Searched location', $s['usage']['location'] ?: 'Belgium'],
             ['Keywords', implode(', ', $b['keywords'])], ['Rules', implode("\n", self::rulesText($s))], ['Clients held back', implode(', ', $s['clients'])],
             ['Excluded as already known', "$kn (earlier searches {$s['known']['earlier']}, in Atlas job {$s['known']['atlas']})"],
+            ['Ready for JP', count($ready) - 1 . ' (shortlisted, verified on LinkedIn, nothing left to check on LinkedIn)'],
             ['Profiles found', (string) $n['raw']], ['Shortlisted', (string) $n['shortlist']], ['Reserve', (string) $n['reserve']], ['Approved (in Atlas)', (string) $n['approved']],
             ['Excluded', (string) $n['excluded']], ['Held back', (string) $n['held']], ['Rejected by JP', (string) $n['rejected']],
             ['LinkedIn', $ver['text'] . ' · ' . $this->linkedinState($s)['text']],
@@ -2113,7 +2313,7 @@ TXT;
             ['Claude spend', '€' . number_format($s['usage']['claudeEur'], 3) . ' in ' . $s['usage']['claudeCalls'] . ' calls (limit €' . number_format($s['limits']['maxClaudeEur'], 2) . ')'],
             ['Progress log', implode("\n", array_slice($s['progress']['log'], -40))],
             ['Never invented', 'Anything not on a profile is "Unverified" or "confirm on call".']];
-        $bytes = XlsxWriter::build(['Candidates' => $cands, 'Reserve' => $reserve, 'Excluded - held back' => $excl, 'Notes' => $notes]);
+        $bytes = XlsxWriter::build(['Ready for JP' => $ready, 'Candidates' => $cands, 'Reserve' => $reserve, 'Excluded - held back' => $excl, 'Notes' => $notes]);
         return ['name' => $this->fileName($s), 'bytes' => $bytes];
     }
 
