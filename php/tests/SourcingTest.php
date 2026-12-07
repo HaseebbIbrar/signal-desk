@@ -415,14 +415,14 @@ test('sourcing approve: an Atlas error stops the push; the retry continues where
     eq(3, count($atlas2->writes));
 });
 
-test('sourcing Excel: file name, three sheets (Candidates with Score last, Excluded - held back with reasons, Notes with usage)', function () {
+test('sourcing Excel: file name, sheets (Ready for JP first, Candidates with Score last, Excluded - held back with reasons, Notes with usage)', function () {
     [$s] = t_src();
     $id = t_src_run($s);
     $x = $s->excel($id);
     eq('Example MSSP NV - Data Engineer - ' . gmdate('Y-m-d') . '.xlsx', $x['name']);
     $b = $x['bytes'];
     eq("PK\x03\x04", substr($b, 0, 4));
-    foreach (['<sheet name="Candidates"', '<sheet name="Reserve"', '<sheet name="Excluded - held back"', '<sheet name="Notes"'] as $want) ok(str_contains($b, $want), $want);
+    foreach (['<sheet name="Ready for JP"', '<sheet name="Candidates"', '<sheet name="Reserve"', '<sheet name="Excluded - held back"', '<sheet name="Notes"'] as $want) ok(str_contains($b, $want), $want);
     foreach (['Skills for this job', 'Distance to office (km)', 'Held back: works at client (ML6)', 'LinkedIn status', 'Changes found', 'Not verified', 'Candidates needed',
         'Already in Atlas job (Rejected)', 'Prospeo search credits', 'Claude spend', 'Must-haves', 'Location unverified', 'Excluded as already known'] as $want) {
         ok(str_contains($b, htmlspecialchars($want, ENT_XML1 | ENT_QUOTES)), "xlsx contains $want");
@@ -433,7 +433,7 @@ test('sourcing Excel: file name, three sheets (Candidates with Score last, Exclu
         file_put_contents($f, $b);
         $z = new ZipArchive();
         eq(true, $z->open($f));
-        ok($z->locateName('xl/worksheets/sheet4.xml') !== false, 'sheet4');
+        ok($z->locateName('xl/worksheets/sheet5.xml') !== false, 'sheet5');
         $z->close();
     }
     eq('C', XlsxWriter::col(2));

@@ -38,14 +38,19 @@ try {
     }
     $store = new SourcingStore($config['STORAGE_DIR'] . '/sourcing');
     foreach ($ids as $id) {
-        $s = Sourcing::make($config, (string) $store->get($id)['createdBy'], $privateDir);
-        $steps = 0;
-        do {
-            $v = $s->step($id);
-            $steps++;
-        } while ($v['search']['status'] === 'running' && empty($v['busy']) && time() - $t0 < $maxSeconds);
-        $n = $v['search']['counts'];
-        fwrite(STDOUT, "sourcing-run: $id status={$v['search']['status']} phase={$v['search']['phase']} steps=$steps found={$n['raw']} shortlist={$n['shortlist']}\n");
+        // one search that cannot be read right now (another request is saving it) never stops the others: retried next run
+        try {
+            $s = Sourcing::make($config, (string) $store->get($id)['createdBy'], $privateDir);
+            $steps = 0;
+            do {
+                $v = $s->step($id);
+                $steps++;
+            } while ($v['search']['status'] === 'running' && empty($v['busy']) && time() - $t0 < $maxSeconds);
+            $n = $v['search']['counts'];
+            fwrite(STDOUT, "sourcing-run: $id status={$v['search']['status']} phase={$v['search']['phase']} steps=$steps found={$n['raw']} shortlist={$n['shortlist']}\n");
+        } catch (\SignalDesk\AppError $e) {
+            fwrite(STDOUT, "sourcing-run: $id skipped this run ({$e->errCode}); retried on the next run\n");
+        }
         if (time() - $t0 >= $maxSeconds) break;
     }
     exit(0);

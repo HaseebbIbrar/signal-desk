@@ -716,7 +716,7 @@
   // ---- One search: brief editor (draft), live progress (running), results (done)
   function sourcingSearchPage() {
     var id = new URLSearchParams(window.location.search).get("id") || "";
-    var st = { v: null, tab: "shortlist", busy: {}, msg: null, projects: null, polling: false };
+    var st = { v: null, tab: "ready", busy: {}, msg: null, projects: null, polling: false };
     clear(app);
     var root = h("div", { class: "sd-o sd-o-stack" });
     app.appendChild(root);
@@ -737,7 +737,7 @@
     function watch() { // waiting for LinkedIn research: refresh every minute while the page is open
       if (st.watching) return;
       st.watching = true;
-      setTimeout(function () { st.watching = false; if (!document.hidden && st.v && st.v.search.status === "linkedin") load(); else if (st.v && st.v.search.status === "linkedin") watch(); }, 60000);
+      setTimeout(function () { st.watching = false; if (!document.hidden && st.v && st.v.search.status === "linkedin") { st.msg = null; load(); } else if (st.v && st.v.search.status === "linkedin") watch(); }, 60000);
     }
     function act(path, body, okMsg) {
       return api(path, { method: "POST", body: Object.assign({ id: id }, body) }).then(function (v) {
@@ -751,7 +751,10 @@
         h("a", { class: "sd-btn-link", href: "/sourcing/searches", text: "All searches" })));
       var sw = sSwitches(v.switches);
       if (sw) root.appendChild(sw);
-      if (st.msg) root.appendChild(sBanner(st.msg[0], st.msg[1]));
+      // one source of truth for LinkedIn: while a run is in progress the server's banner replaces any older LinkedIn message
+      var liBanner = s.linkedin && s.linkedin.banner;
+      if (liBanner) root.appendChild(sBanner("ok", liBanner));
+      if (st.msg && !(liBanner && /^LinkedIn research/.test(st.msg[1]))) root.appendChild(sBanner(st.msg[0], st.msg[1]));
       if (s.error) root.appendChild(sBanner("error", "Stopped: " + s.error));
       if (s.status === "draft") { renderBrief(s); return; }
       if (s.status === "running") {
@@ -844,7 +847,8 @@
 
     function renderResults(v) {
       var s = v.search, n = s.counts;
-      var lists = { shortlist: [], reserve: [], excluded: [] };
+      var lists = { ready: [], shortlist: [], reserve: [], excluded: [] };
+      v.candidates.forEach(function (c) { if (c.ready) lists.ready.push(c); });
       v.candidates.forEach(function (c) { (c.status === "shortlist" || c.status === "approved" ? lists.shortlist : c.status === "reserve" ? lists.reserve : lists.excluded).push(c); });
       root.appendChild(h("p", { class: "sd-o-text sd-o-strong", id: "search-label", text: s.label }));
       root.appendChild(h("div", { class: "sd-o-tiles" }, [["Found", s.progress.found + " of " + s.needed], ["Shortlisted", n.shortlist], ["Reserve", n.reserve], ["Approved → Atlas", n.approved],
@@ -861,7 +865,7 @@
         h("button", { type: "button", class: "sd-btn", text: "Save Excel again", onclick: function () { act("/api/sourcing/publish", {}).then(load, function () {}); } }),
         research));
       if (file.error) root.appendChild(sBanner(file.permission ? "warn" : "error", "Excel not saved to SharePoint: " + file.error + (file.permission ? "\n" + file.permission : "")));
-      root.appendChild(h("div", { class: "sd-o-wrap", role: "tablist" }, [["shortlist", "Shortlist (" + lists.shortlist.length + ")"], ["reserve", "Reserve (" + lists.reserve.length + ")"],
+      root.appendChild(h("div", { class: "sd-o-wrap", role: "tablist" }, [["ready", "Ready for JP (" + lists.ready.length + ")"], ["shortlist", "All shortlisted (" + lists.shortlist.length + ")"], ["reserve", "Reserve (" + lists.reserve.length + ")"],
         ["excluded", "Excluded & held back (" + lists.excluded.length + ")"], ["notes", "Notes"]].map(function (t) {
         return h("button", { type: "button", role: "tab", "aria-selected": st.tab === t[0] ? "true" : "false", class: "sd-btn" + (st.tab === t[0] ? " sd-btn-on" : ""), text: t[1], onclick: function () { st.tab = t[0]; render(); } });
       })));
@@ -877,7 +881,10 @@
           })))));
         return;
       }
-      var rows = st.tab === "reserve" ? lists.reserve : lists.shortlist;
+      var rows = st.tab === "reserve" ? lists.reserve : st.tab === "ready" ? lists.ready : lists.shortlist;
+      if (st.tab === "ready") root.appendChild(h("p", { class: "sd-o-small sd-muted", id: "ready-help", text: lists.ready.length
+        ? "Shortlisted, verified on LinkedIn, nothing left to check on LinkedIn (a \"confirm on call\" note may remain)."
+        : "Nobody is ready yet: shortlisted people appear here once they are verified on LinkedIn with nothing left to check (see All shortlisted)." }));
       if (st.tab === "reserve") root.appendChild(h("p", { class: "sd-o-small sd-muted", text: "Qualified, but beyond the " + s.needed + " needed. When someone on the shortlist is rejected, held back or fails the LinkedIn check, the best reserve person moves up (see Notes)." }));
       var langs = s.languages || ["dutch"];
       var head = ["Score", "Name", "Current company", "Title", "Skills for this job", "Years exp.", "Location", "Distance (km)"]

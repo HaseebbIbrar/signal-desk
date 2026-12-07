@@ -25,8 +25,14 @@ final class JsonStore
     {
         $dir = dirname($file);
         if (!is_dir($dir)) mkdir($dir, 0700, true);
+        // invalid UTF-8 (e.g. from an external profile) is replaced, never a reason to write an empty file
+        $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_INVALID_UTF8_SUBSTITUTE);
+        if ($json === false) throw new \RuntimeException('Cannot save ' . basename($file) . ': ' . json_last_error_msg());
         $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
-        file_put_contents($tmp, json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION), LOCK_EX);
+        if (file_put_contents($tmp, $json, LOCK_EX) !== strlen($json)) {
+            @unlink($tmp);
+            throw new \RuntimeException('Cannot save ' . basename($file) . ' (disk full or not writable)');
+        }
         @chmod($tmp, 0600);
         if (!@rename($tmp, $file)) {
             // Windows cannot rename over an open/existing file in some cases: fall back to copy.
