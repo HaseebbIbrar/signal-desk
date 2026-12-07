@@ -954,6 +954,7 @@
     var root = h("div", { class: "sd-o sd-o-stack" });
     app.appendChild(root);
     var flash = null; // the last result, shown above the list after it reloads
+    var bulkLast = null; // the last Bulk verify / Bulk add result: { search, kind, message, results }
     function load() {
       api("/api/sourcing/research").then(render, function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
     }
@@ -965,17 +966,18 @@
       return h("input", { class: "sd-input sd-s-input", type: type || "text", name: name, required: !!required, autocomplete: "off" });
     }
     function budgetCard(b) {
-      var inp = h("input", { class: "sd-input sd-s-input", type: "number", min: "0", max: "5000", step: "1", name: "opened", value: String(b.opened) });
+      var inp = h("input", { class: "sd-input sd-s-input", type: "text", inputmode: "numeric", name: "opened", value: String(b.opened), "aria-describedby": "research-budget-help" });
       var msg = h("div", { id: "research-budget-result", role: "status", "aria-live": "polite" });
       var save = h("button", { type: "button", class: "sd-btn", id: "research-budget-save", text: "Save profiles opened today" });
       save.addEventListener("click", function () {
         save.disabled = true; clear(msg);
-        api("/api/sourcing/research/budget", { method: "POST", body: { opened: Number(inp.value) } }).then(function () { load(); },
+        api("/api/sourcing/research/budget", { method: "POST", body: { opened: String(inp.value).trim() } }).then(function () { load(); },
           function (e) { msg.appendChild(sBanner("error", e.message)); save.disabled = false; });
       });
       return h("section", { class: "sd-card sd-o-pad sd-o-stack-s", id: "research-budget", "aria-label": "Daily LinkedIn profile budget" },
         h("p", { class: "sd-o-text sd-o-strong", id: "research-budget-text", text: "LinkedIn " + b.text + (b.used ? ": budget used up, stop for today (the next run continues)" : "") }),
-        h("div", { class: "sd-o-wrap" }, labelled("research-budget-opened", "Profiles opened today", inp), save), msg);
+        h("div", { class: "sd-o-wrap" }, labelled("research-budget-opened", "Profiles opened today", inp), save),
+        h("p", { class: "sd-o-small sd-muted", id: "research-budget-help", text: "Enter the total (e.g. 34), or +N to add N profiles opened (e.g. +1, +12)." }), msg);
     }
     function render(d) {
       clear(root);
@@ -1013,14 +1015,83 @@
       // 1) verify
       card.appendChild(h("h3", { class: "sd-o-strong", id: fid + "-verify-h", text: "1. Verify on LinkedIn (" + s.verify.length + " to check, highest score first)" }));
       if (!s.verify.length) card.appendChild(h("p", { class: "sd-o-small sd-muted", text: "Everyone on the shortlist is verified." }));
+      if (s.verify.length) card.appendChild(bulkBox(s, "verify", budget));
       s.verify.forEach(function (c) { card.appendChild(verifyForm(s, c, result, budget)); });
       // 2) discover
       card.appendChild(h("h3", { class: "sd-o-strong", text: "2. Find new people on LinkedIn" }));
       if (s.targetReached) card.appendChild(h("p", { class: "sd-o-text", id: fid + "-target", text: "Target reached (" + s.needed + " needed): no new people for this search. Finish the verification above." }));
-      else card.appendChild(addForm(s, result, budget));
+      else { card.appendChild(bulkBox(s, "add", budget)); card.appendChild(addForm(s, result, budget)); }
       var known = h("ul", { class: "sd-s-known", id: fid + "-known" }, s.known.map(function (k) { return h("li", { text: k.name + " · " + (k.linkedin || "no LinkedIn") + " · " + k.reason }); }));
       card.appendChild(h("details", null, h("summary", { class: "sd-o-strong", text: "Already known (" + s.known.length + "): skip these people" }), known));
       return card;
+    }
+    // Bulk verify / Bulk add: one JSON array per save; the format and a filled example are shown above the box (the task reads them there)
+    function bulkFormat(s, kind) {
+      var musts = (s.brief.mustHaves || []).map(function (m) { return m.text; });
+      var mh = {};
+      musts.forEach(function (m, i) { mh[m] = i === musts.length - 1 && musts.length > 1 ? "not_on_profile" : "confirmed"; });
+      if (kind === "verify") {
+        var first = s.verify[0] || { id: "c1", linkedin: "" };
+        var second = s.verify[1] || { id: "c2" };
+        return ["Paste a JSON array, one object per person (at most 50 per save). Fields:",
+          "  personId         the person's id on this page (e.g. " + first.id + "), or the Atlas person id; or leave it out and give linkedinUrl",
+          "  linkedinUrl      https://www.linkedin.com/in/…",
+          "  currentTitle, currentCompany, startDate (YYYY-MM at the current company), city (\"Gent, Belgium\")",
+          "  employmentType   \"permanent\" | \"freelance\" | \"unclear\"",
+          "  relevantYears    whole number, from the job dates",
+          "  dutchEvidence, frenchEvidence, skills (text or a list), notes",
+          "  mustHaves        {\"<must-have>\": \"confirmed\" | \"not_on_profile\"}; this search's must-haves: " + (musts.length ? musts.join(" · ") : "none"),
+          "  profileNotFound  true when the profile cannot be found (the other fields are then ignored)",
+          "Example:",
+          JSON.stringify([{ personId: first.id, linkedinUrl: first.linkedin || "https://www.linkedin.com/in/example-person", currentTitle: s.title || "Data Engineer",
+            currentCompany: "Example NV", startDate: "2022-03", city: "Gent, Belgium", employmentType: "permanent", relevantYears: 6,
+            dutchEvidence: "Dutch – native (Languages section)", frenchEvidence: "French – professional working proficiency", skills: "Python, Airflow, SQL",
+            mustHaves: mh, profileNotFound: false, notes: "Data Engineer at Example NV since 2022-03; before: BI developer 2018-2022" },
+            { personId: second.id, profileNotFound: true }], null, 2)].join("\n");
+      }
+      return ["Paste a JSON array, one object per NEW person found on LinkedIn (at most 50 per save). Fields:",
+        "  name (required), linkedinUrl (required, https://www.linkedin.com/in/…)",
+        "  currentTitle, currentCompany, city (\"Gent, Belgium\")",
+        "  employmentType   \"permanent\" | \"freelance\" | \"unclear\" (or own company, interim…)",
+        "  relevantYears    whole number, from the job dates",
+        "  dutchEvidence, frenchEvidence, skills (text or a list), notes",
+        "People already known (list below) or already in this search are refused per row with the reason.",
+        "Example:",
+        JSON.stringify([{ name: "Example Person", linkedinUrl: "https://www.linkedin.com/in/example-person", currentTitle: s.title || "Data Engineer", currentCompany: "Example NV",
+          city: "Antwerpen, Belgium", employmentType: "permanent", relevantYears: 7, dutchEvidence: "Dutch – native (Languages section)", frenchEvidence: "",
+          skills: ["Python", "Airflow"], notes: "Data Engineer at Example NV since 2021-01; before: Developer at Other NV 2017-2020" }], null, 2)].join("\n");
+    }
+    function bulkBox(s, kind, budget) {
+      var fid = "research-" + s.id + "-bulk-" + kind;
+      var title = kind === "verify" ? "Bulk verify (several shortlisted people in one go)" : "Bulk add (several new LinkedIn people in one go)";
+      var area = h("textarea", { class: "sd-k-textarea sd-s-bulk", name: "json", rows: "10", spellcheck: "false", "aria-describedby": fid + "-format" });
+      var btn = h("button", { type: "button", class: "sd-btn sd-btn-on", id: fid + "-save", text: "Save all", disabled: !!budget.used,
+        "aria-label": "Save all – " + (kind === "verify" ? "Bulk verify" : "Bulk add") + " – " + s.title + " (search " + s.id + ")" });
+      var out = h("div", { id: fid + "-results", role: "status", "aria-live": "polite" });
+      var last = bulkLast && bulkLast.search === s.id && bulkLast.kind === kind ? bulkLast : null;
+      if (last) {
+        out.appendChild(sBanner(last.results.every(function (r) { return r.ok; }) ? "ok" : "warn", last.message));
+        out.appendChild(h("ol", { class: "sd-s-bulk-results", id: fid + "-list" }, last.results.map(function (r) {
+          return h("li", { class: r.ok ? "sd-s-ok" : "sd-s-err", "data-row": String(r.row), "data-ok": r.ok ? "1" : "0",
+            text: "Row " + r.row + (r.who ? " (" + r.who + ")" : "") + ": " + r.message });
+        })));
+      }
+      btn.addEventListener("click", function () {
+        var txt = area.value.trim();
+        clear(out);
+        if (!txt) { out.appendChild(sBanner("error", "Paste the JSON array first.")); return; }
+        btn.disabled = true;
+        btn.textContent = "Saving…";
+        api("/api/sourcing/research/" + (kind === "verify" ? "verify-bulk" : "add-bulk"), { method: "POST", body: { id: s.id, json: txt } }).then(function (d) {
+          bulkLast = { search: s.id, kind: kind, message: d.message, results: d.results || [] };
+          render(d);
+        }, function (err) { out.appendChild(sBanner("error", err.message)); btn.disabled = false; btn.textContent = "Save all"; });
+      });
+      return h("section", { class: "sd-card sd-o-pad sd-o-stack-s sd-s-verify", id: fid, "aria-labelledby": fid + "-h" },
+        h("h4", { class: "sd-o-strong", id: fid + "-h", text: title }),
+        h("pre", { class: "sd-s-format", id: fid + "-format", text: bulkFormat(s, kind) }),
+        h("div", { class: "sd-s-field" }, h("label", { for: fid + "-json", class: "sd-o-label", text: (kind === "verify" ? "Bulk verify" : "Bulk add") + " – JSON array" }), (area.id = fid + "-json", area)),
+        h("div", { class: "sd-o-wrap" }, btn), out);
     }
     function verifyForm(s, c, result, budget) {
       var fid = "research-" + s.id + "-" + c.id;

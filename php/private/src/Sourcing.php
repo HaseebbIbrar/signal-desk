@@ -1262,6 +1262,9 @@ TXT;
             if ($must['check'] === 'language' && ($lang = SourcingRules::language($must['text']))) {
                 $st = $c[$lang] === 'Listed on profile' ? 'met' : ($st === 'missing' ? 'missing' : 'not_visible');
             }
+            $said = $c['live']['mustHaves'][$must['text']] ?? null; // Bulk verify: the researcher checked it on LinkedIn
+            if ($said === 'confirmed') { $st = 'met'; $ev = $ev !== '' ? $ev : 'Confirmed on LinkedIn'; }
+            elseif ($said === 'not_on_profile') { $st = 'not_visible'; $ev = ''; }
             // Not visible on an Atlas/Prospeo profile: kept, "Unverified – check on LinkedIn"; the LinkedIn check decides.
             // Only a clear contradiction (missing) excludes straight away. After the LinkedIn check, not on LinkedIn = absent.
             if ($st === 'not_visible' && !$liChecked) $st = 'unverified';
@@ -1878,7 +1881,9 @@ TXT;
     /** The task (or JP) records how many profiles it opened today; at the limit the run stops and the next run resumes. */
     public function saveBudget(mixed $opened): array
     {
-        if (!is_numeric($opened) || (int) $opened != $opened || (int) $opened < 0 || (int) $opened > 5000) throw new ValidationError('Profiles opened today must be a whole number.');
+        if (is_string($opened) && preg_match('~^\s*\+\s*(\d{1,4})\s*$~', $opened, $m)) $opened = $this->budget()['opened'] + (int) $m[1]; // "+N": N more opened
+        if (is_string($opened)) $opened = trim($opened);
+        if (!is_numeric($opened) || (int) $opened != $opened || (int) $opened < 0 || (int) $opened > 5000) throw new ValidationError('Profiles opened today must be a whole number, or +N to add N.');
         $today = self::brussels(($this->now)())->format('Y-m-d');
         JsonStore::write($this->sfile(self::BUDGET_FILE), ['date' => $today, 'opened' => (int) $opened]);
         $b = $this->budget();
@@ -2044,6 +2049,30 @@ TXT;
     /** A person found on LinkedIn (by the browser task or by hand): the same rules and scoring as the rest. Never reveals phones. */
     public function addResearch(string $id, array $in): array
     {
+        [$name, $li, $running] = $this->addOne($id, $in);
+        if (!$running) {
+            for ($i = 0; $i < 4; $i++) {
+                if ($this->store->get($id)['status'] !== 'running') break;
+                $this->step($id);
+            }
+        }
+        return $this->view($id) + ['message' => $this->addResult($id, $name, $li)];
+    }
+
+    /** "<name>: shortlisted (78/100)" / "excluded: …" for a person just added. */
+    private function addResult(string $id, string $name, string $li): string
+    {
+        $last = null;
+        foreach ($this->store->get($id)['candidates'] as $x) if (SourcingRules::slug($x['linkedin']) === SourcingRules::slug($li)) $last = $x;
+        return $name . ': ' . ($last ? match ($last['status']) {
+            'shortlist' => 'shortlisted' . ($last['score'] !== null ? " ({$last['score']}/100)" : ''),
+            'reserve' => 'qualified, in Reserve' . ($last['score'] !== null ? " ({$last['score']}/100)" : ''),
+            'held' => $last['why'], 'excluded' => 'excluded: ' . $last['why'], 'pending' => 'added (scored by the running search)', default => $last['status'] } : 'added');
+    }
+
+    /** Add one LinkedIn person (form or Bulk add row), not yet scored. @return array{0:string,1:string,2:bool} name, LinkedIn URL, search was already running */
+    private function addOne(string $id, array $in): array
+    {
         $name = trim((string) ($in['name'] ?? ''));
         $li = trim((string) ($in['linkedin'] ?? ''));
         if ($name === '' || mb_strlen($name) > 120) throw new ValidationError('Name is required.');
@@ -2051,7 +2080,7 @@ TXT;
         $f = fn (string $k, int $len) => mb_substr(trim((string) (is_scalar($in[$k] ?? null) ? $in[$k] : '')), 0, $len);
         $employment = $f('employment', 40);
         $lines = ['Source: LinkedIn research (checked live on LinkedIn)', 'Current: ' . $f('title', 200) . ($f('company', 150) !== '' ? ' at ' . $f('company', 150) : ''),
-            'Location: ' . $f('location', 150), 'Years of experience (as entered): ' . $f('years', 20), 'Dutch evidence: ' . $f('dutch', 300),
+            'Location: ' . $f('location', 150), 'Years of experience (as entered): ' . $f('years', 20), 'Dutch evidence: ' . $f('dutch', 300), 'French evidence: ' . $f('french', 300),
             'Employment type (as entered): ' . $employment, 'Skills: ' . $f('skills', 1000), 'Notes: ' . $f('notes', 2000)];
         $c = self::candidate(['source' => 'linkedin', 'name' => $name, 'linkedin' => $li, 'company' => $f('company', 150), 'title' => $f('title', 200),
             'headline' => $employment, 'location' => $f('location', 150), 'profile' => implode("\n", array_filter($lines, fn ($l) => !str_ends_with($l, ': '))),
@@ -2080,19 +2109,124 @@ TXT;
             return $s;
         });
         Audit::event('sourcing_research_add', ['user' => $this->user, 'search' => $id]);
-        if (!$running) {
-            for ($i = 0; $i < 4; $i++) {
+        return [$name, $li, $running];
+    }
+
+    public const BULK_MAX = 50;
+
+    /** The pasted JSON array (at most BULK_MAX objects). */
+    private static function bulkItems(mixed $json): array
+    {
+        $d = is_array($json) ? $json : json_decode(trim((string) $json), true);
+        if (!is_array($d) || ($d && !array_is_list($d))) throw new ValidationError('Paste a JSON array: [ {…}, {…} ] (see the format above the box).');
+        if (!$d) throw new ValidationError('The JSON array is empty.');
+        if (count($d) > self::BULK_MAX) throw new ValidationError('At most ' . self::BULK_MAX . ' people per save (this has ' . count($d) . ').');
+        return $d;
+    }
+
+    /** A text field of a bulk row (lists joined with ", "; numbers as text). */
+    private static function bulkStr(array $r, string $k): string
+    {
+        $v = $r[$k] ?? '';
+        if (is_array($v)) $v = implode(', ', array_filter(array_map(fn ($x) => is_scalar($x) ? trim((string) $x) : '', $v)));
+        return is_scalar($v) && !is_bool($v) ? trim((string) $v) : '';
+    }
+
+    private static function bulkWho(mixed $r): string
+    {
+        if (!is_array($r)) return '';
+        foreach (['name', 'personId', 'linkedinUrl'] as $k) if (($v = self::bulkStr($r, $k)) !== '') return mb_substr($v, 0, 120);
+        return '';
+    }
+
+    private static function bulkRow(mixed $r): array
+    {
+        if (!is_array($r) || ($r && array_is_list($r))) throw new ValidationError('Each row must be an object { … }.');
+        return $r;
+    }
+
+    /** The search's person for a Bulk verify row: personId (the id on this page, or the Atlas person id), else the LinkedIn URL. */
+    private function bulkCandidate(array $s, array $r): array
+    {
+        $pid = self::bulkStr($r, 'personId');
+        $slug = SourcingRules::slug(self::bulkStr($r, 'linkedinUrl'));
+        foreach ($s['candidates'] as $c) {
+            if ($pid !== '' ? ($c['id'] === $pid || ($c['atlasId'] ?? '') === $pid) : ($slug && SourcingRules::slug($c['linkedin']) === $slug)) return $c;
+        }
+        if ($pid === '' && !$slug) throw new ValidationError('Give personId (from this page) or linkedinUrl.');
+        throw new AppError(404, 'NOT_IN_SEARCH', 'Not in this search: ' . ($pid !== '' ? "personId \"$pid\"" : 'linkedinUrl ' . self::bulkStr($r, 'linkedinUrl')));
+    }
+
+    /**
+     * Bulk verify: several LinkedIn checks in one go. Each row runs exactly what one Verify form does (history, change flags, rules,
+     * re-score, reserve moves up); a bad row gets its own error and never blocks the others. The Excel file is rebuilt once.
+     */
+    public function verifyBulk(string $id, mixed $json): array
+    {
+        $items = self::bulkItems($json);
+        $this->researchable($this->store->get($id));
+        $results = [];
+        $saved = 0;
+        foreach ($items as $i => $r) {
+            try {
+                $r = self::bulkRow($r);
+                $c = $this->bulkCandidate($this->store->get($id), $r);
+                $emp = strtolower(self::bulkStr($r, 'employmentType'));
+                $in = ['linkedin' => self::bulkStr($r, 'linkedinUrl'), 'title' => self::bulkStr($r, 'currentTitle'), 'company' => self::bulkStr($r, 'currentCompany'),
+                    'start' => self::bulkStr($r, 'startDate'), 'location' => self::bulkStr($r, 'city'), 'employment' => $emp === 'employee' ? 'permanent' : $emp,
+                    'years' => self::bulkStr($r, 'relevantYears'), 'dutch' => self::bulkStr($r, 'dutchEvidence'), 'french' => self::bulkStr($r, 'frenchEvidence'),
+                    'skills' => self::bulkStr($r, 'skills'), 'notes' => self::bulkStr($r, 'notes'), 'notFound' => ($r['profileNotFound'] ?? false) === true,
+                    'mustHaves' => $r['mustHaves'] ?? []];
+                $msg = $this->verifyOne($id, $c['id'], $in);
+                $results[] = ['row' => $i + 1, 'who' => $c['name'], 'ok' => true, 'message' => 'Saved – ' . $msg];
+                $saved++;
+            } catch (AppError $e) {
+                $results[] = ['row' => $i + 1, 'who' => self::bulkWho($r), 'ok' => false, 'message' => $e->getMessage()];
+            } catch (\Throwable $e) {
+                $results[] = ['row' => $i + 1, 'who' => self::bulkWho($r), 'ok' => false, 'message' => 'Not saved: ' . mb_substr($e->getMessage(), 0, 200)];
+            }
+        }
+        if ($saved) $this->publish($id);
+        Audit::event('sourcing_verify_bulk', ['user' => $this->user, 'search' => $id, 'rows' => count($items), 'saved' => $saved]);
+        return $this->researchQueue() + ['results' => $results, 'search' => $id, 'kind' => 'verify', 'message' => "Bulk verify: $saved of " . count($items) . ' saved'];
+    }
+
+    /**
+     * Bulk add: several new LinkedIn people in one go (the Add candidate fields). Known and duplicate people are refused per row
+     * with the reason; the others are added, then scored together (the same rules and Claude scoring as one Add).
+     */
+    public function addBulk(string $id, mixed $json): array
+    {
+        $items = self::bulkItems($json);
+        $this->researchable($this->store->get($id));
+        $results = [];
+        $added = [];
+        foreach ($items as $i => $r) {
+            try {
+                $r = self::bulkRow($r);
+                $in = ['name' => self::bulkStr($r, 'name'), 'linkedin' => self::bulkStr($r, 'linkedinUrl'), 'company' => self::bulkStr($r, 'currentCompany'),
+                    'title' => self::bulkStr($r, 'currentTitle'), 'location' => self::bulkStr($r, 'city'), 'years' => self::bulkStr($r, 'relevantYears'),
+                    'dutch' => self::bulkStr($r, 'dutchEvidence'), 'french' => self::bulkStr($r, 'frenchEvidence'), 'employment' => self::bulkStr($r, 'employmentType'),
+                    'skills' => self::bulkStr($r, 'skills'), 'notes' => self::bulkStr($r, 'notes')];
+                [$name, $li] = $this->addOne($id, $in);
+                $added[$i] = [$name, $li];
+                $results[$i] = ['row' => $i + 1, 'who' => $name, 'ok' => true, 'message' => 'Saved'];
+            } catch (AppError $e) {
+                $results[$i] = ['row' => $i + 1, 'who' => self::bulkWho($r), 'ok' => false, 'message' => $e->getMessage()];
+            } catch (\Throwable $e) {
+                $results[$i] = ['row' => $i + 1, 'who' => self::bulkWho($r), 'ok' => false, 'message' => 'Not saved: ' . mb_substr($e->getMessage(), 0, 200)];
+            }
+        }
+        if ($added) { // score them now: Claude scores 20 per step
+            for ($n = 0; $n < 4 + 2 * (int) ceil(count($added) / 20); $n++) {
                 if ($this->store->get($id)['status'] !== 'running') break;
                 $this->step($id);
             }
+            foreach ($added as $i => [$name, $li]) $results[$i]['message'] = 'Saved – ' . $this->addResult($id, $name, $li);
         }
-        $s = $this->store->get($id);
-        $last = null;
-        foreach ($s['candidates'] as $x) if (SourcingRules::slug($x['linkedin']) === SourcingRules::slug($li)) $last = $x;
-        return $this->view($id) + ['message' => $name . ': ' . ($last ? match ($last['status']) {
-            'shortlist' => 'shortlisted' . ($last['score'] !== null ? " ({$last['score']}/100)" : ''),
-            'reserve' => 'qualified, in Reserve' . ($last['score'] !== null ? " ({$last['score']}/100)" : ''),
-            'held' => $last['why'], 'excluded' => 'excluded: ' . $last['why'], 'pending' => 'added (scored by the running search)', default => $last['status'] } : 'added')];
+        ksort($results);
+        Audit::event('sourcing_add_bulk', ['user' => $this->user, 'search' => $id, 'rows' => count($items), 'saved' => count($added)]);
+        return $this->researchQueue() + ['results' => array_values($results), 'search' => $id, 'kind' => 'add', 'message' => 'Bulk add: ' . count($added) . ' of ' . count($items) . ' saved'];
     }
 
     /**
@@ -2101,6 +2235,14 @@ TXT;
      * "Profile not found" keeps the person, flagged "Not verified on LinkedIn".
      */
     public function verify(string $id, string $cid, array $in): array
+    {
+        $msg = $this->verifyOne($id, $cid, $in);
+        $this->publish($id);
+        return $this->view($id) + ['message' => $msg];
+    }
+
+    /** One LinkedIn check (the Verify form, or one row of Bulk verify), without rebuilding the Excel file. @return string the result */
+    public function verifyOne(string $id, string $cid, array $in): string
     {
         $f = fn (string $k, int $len) => mb_substr(trim((string) (is_scalar($in[$k] ?? null) ? $in[$k] : '')), 0, $len);
         $notFound = ($in['notFound'] ?? false) === true || in_array($in['notFound'] ?? '', ['1', 'on', 'yes', 'true'], true);
@@ -2111,10 +2253,16 @@ TXT;
         $years = $f('years', 3);
         if ($years !== '' && (!ctype_digit($years) || (int) $years > 60)) throw new ValidationError('Relevant years must be a whole number (from the job dates).');
         if (!$notFound && $f('title', 200) === '' && $f('company', 150) === '') throw new ValidationError('Enter the current title and company (or tick "Profile not found").');
+        // Bulk verify: the researcher's own reading of each must-have ("confirmed" / "not_on_profile") overrides the AI's
+        $mhIn = $in['mustHaves'] ?? [];
+        if (!is_array($mhIn)) throw new ValidationError('mustHaves must be an object: {"<must-have>": "confirmed" | "not_on_profile"}.');
+        foreach ($mhIn as $k => $v) {
+            if (!in_array($v, ['confirmed', 'not_on_profile'], true)) throw new ValidationError("Must-have \"$k\": use \"confirmed\" or \"not_on_profile\".");
+        }
         $this->assertBudget();
         $now = gmdate('c', ($this->now)());
         $rescore = false;
-        $this->store->update($id, function ($s) use ($cid, $f, $notFound, $li, $emp, $years, $now, &$rescore) {
+        $this->store->update($id, function ($s) use ($cid, $f, $notFound, $li, $emp, $years, $now, $mhIn, &$rescore) {
             $this->researchable($s);
             $i = $this->candidateIndex($s, $cid);
             $c = &$s['candidates'][$i];
@@ -2127,6 +2275,13 @@ TXT;
                 unset($c);
                 $this->finishState($s);
                 return $s;
+            }
+            $live = [];
+            foreach ($mhIn as $k => $v) {
+                $hit = null;
+                foreach ($s['brief']['mustHaves'] as $m) if (Phrases::lower(trim($m['text'])) === Phrases::lower(trim((string) $k))) $hit = $m['text'];
+                if ($hit === null) throw new ValidationError("Unknown must-have \"$k\" (this search's must-haves: " . implode(', ', array_column($s['brief']['mustHaves'], 'text')) . ').');
+                $live[$hit] = $v;
             }
             $old = ['at' => $now, 'source' => $c['source'], 'title' => $c['title'], 'company' => $c['company'], 'location' => $c['location'], 'linkedin' => $c['linkedin'],
                 'employment' => $c['employment'], 'years' => $c['years']];
@@ -2152,11 +2307,12 @@ TXT;
             $block = ['LinkedIn check ' . substr($now, 0, 10) . ' (current: this overrides the older data below)',
                 'Current: ' . $c['title'] . ($c['company'] !== '' ? ' at ' . $c['company'] : '') . ($f('start', 20) !== '' ? ' (since ' . $f('start', 20) . ')' : ''),
                 'Location: ' . $c['location'], 'Employment: ' . ($emp ?: 'unclear'), 'Relevant years (from LinkedIn job dates): ' . $years,
-                'Dutch evidence: ' . $f('dutch', 300), 'Skills: ' . $f('skills', 1000), 'Notes: ' . $f('notes', 2000)];
+                'Dutch evidence: ' . $f('dutch', 300), 'French evidence: ' . $f('french', 300), 'Skills: ' . $f('skills', 1000), 'Notes: ' . $f('notes', 2000)];
+            foreach ($live as $k => $v) $block[] = ($v === 'confirmed' ? 'Must-have confirmed on LinkedIn: ' : 'Must-have not on the LinkedIn profile: ') . $k;
             $older = (string) preg_replace('~^Current:~m', 'Earlier record, current then:', (string) $c['profile']);
             $c['profile'] = mb_substr(implode("\n", array_filter($block, fn ($l) => !str_ends_with($l, ': '))) . "\n--- older data (Atlas / Prospeo) ---\n" . $older, 0, 6000);
             $c['live'] = ['employment' => $emp === 'permanent' ? 'employee' : ($emp === 'freelance' ? 'freelance' : 'unclear'), 'years' => $years !== '' ? (int) $years : null,
-                'start' => $f('start', 20)];
+                'start' => $f('start', 20), 'mustHaves' => $live];
             $name = $c['name'];
             $this->log($s, "LinkedIn check: $name – " . ($changes ? implode('; ', $changes) : 'no changes'));
             if ($c['status'] === 'approved') { // in Atlas already: recorded, not judged again
@@ -2179,14 +2335,13 @@ TXT;
             return $s;
         });
         if ($rescore) $this->rescore($id, $cid);
-        $this->publish($id);
         $c = null;
         foreach ($this->store->get($id)['candidates'] as $x) if ($x['id'] === $cid) $c = $x;
         Audit::event('sourcing_verify', ['user' => $this->user, 'search' => $id, 'candidate' => $cid, 'result' => $notFound ? 'not_found' : (string) ($c['status'] ?? '')]);
         $msg = $c['name'] . ': ' . ($notFound ? 'profile not found, kept and flagged "Not verified on LinkedIn"'
             : (in_array($c['status'], ['shortlist', 'reserve'], true) ? 'verified, still qualified (' . $c['score'] . '/100' . ($c['status'] === 'reserve' ? ', now in Reserve' : '') . ')'
             : ($c['status'] === 'approved' ? 'verified (already in Atlas)' : 'verified, now ' . ($c['status'] === 'held' ? 'held back' : 'excluded') . ': ' . $c['why'])));
-        return $this->view($id) + ['message' => $msg];
+        return $msg;
     }
 
     /** Claude scores one verified person again (the search's budget applies; over budget the last AI answer is applied to the live values). */
@@ -2417,8 +2572,8 @@ final class LinkedInTask
 /** Per-user hourly limits for the costly sourcing actions (timestamps only, storage/sourcing-limits.json). */
 final class SourcingLimiter
 {
-    public const LIMITS = ['brief' => 30, 'approve' => 60, 'research' => 120, 'verify' => 150, 'linkedin' => 10];
-    private const WHAT = ['brief' => 'job ads read', 'approve' => 'approvals', 'research' => 'LinkedIn people added', 'verify' => 'LinkedIn checks', 'linkedin' => 'LinkedIn task starts'];
+    public const LIMITS = ['brief' => 30, 'approve' => 60, 'research' => 120, 'verify' => 150, 'linkedin' => 10, 'bulk' => 60];
+    private const WHAT = ['brief' => 'job ads read', 'approve' => 'approvals', 'research' => 'LinkedIn people added', 'verify' => 'LinkedIn checks', 'linkedin' => 'LinkedIn task starts', 'bulk' => 'bulk saves'];
     /** @var callable(): int */
     public $now;
 
