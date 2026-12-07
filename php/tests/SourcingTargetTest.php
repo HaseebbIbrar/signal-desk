@@ -245,7 +245,8 @@ test('sourcing LinkedIn trigger errors: 401/403/404 not connected, 429 queued, 4
     [$s] = t_src();
     $s->now = fn () => t_mon(11);
     $id = t_src_run($s);
-    ok(str_contains($s->view($id)['search']['linkedin']['text'], 'LINKEDIN_TASK_ID / LINKEDIN_TASK_TOKEN missing'), 'not set up');
+    eq('Waiting – LinkedIn research picks this up within ~5 min (weekdays 09:00–18:00)', $s->view($id)['search']['linkedin']['text'], 'not set up: waiting, not an error');
+    eq('waiting', $s->view($id)['search']['linkedin']['state']);
     // a 429 is queued: only JP's button tries again (one POST per click)
     [$s, $task] = t_src_task(t_mon(11), [429, 200]);
     $id = t_src_run($s);
