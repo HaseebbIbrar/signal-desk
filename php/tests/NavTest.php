@@ -40,8 +40,8 @@ function t_nav_get(array $config, string $uri, ?string $user = 'jp@x.test'): arr
 
 test('nav: every new path renders its page (data-page for app.js) with the right top tab and sub-tab', function () {
     $c = t_nav_config(tmpdir());
-    foreach (['/bd/signals' => ['signals', 'bd'], '/bd/verified' => ['verified', 'bd'], '/bd/hr' => ['hr', 'bd'], '/sourcing/candidates' => ['candidates', 'sourcing'],
-        '/sourcing/lists' => ['lists', 'sourcing'], '/dashboard' => ['dashboard', 'dashboard'], '/calls/tasks' => ['calls', 'calls'], '/calls/manual' => ['manual', 'calls'], '/inbox' => ['inbox', 'inbox']] as $path => [$page, $top]) {
+    foreach (['/bd/signals' => ['signals', 'bd'], '/bd/verified' => ['verified', 'bd'], '/bd/hr' => ['hr', 'bd'], '/sourcing/searches' => ['searches', 'sourcing'],
+        '/sourcing/new' => ['newsearch', 'sourcing'], '/sourcing/research' => ['research', 'sourcing'], '/sourcing/settings' => ['sourcingsettings', 'sourcing'], '/dashboard' => ['dashboard', 'dashboard'], '/calls/tasks' => ['calls', 'calls'], '/calls/manual' => ['manual', 'calls'], '/inbox' => ['inbox', 'inbox']] as $path => [$page, $top]) {
         eq($page, Nav::pageFor($path), $path);
         [$html, $redir] = t_nav_get($c, $path);
         eq(null, $redir, "$path is not a redirect");
@@ -60,9 +60,13 @@ test('nav: old URLs redirect 301 to the new ones, keeping their query (campaign 
     eq(['/bd/signals?date=2026-11-18', 301], $r('/signals', ['date' => '2026-11-18']));
     eq(['/bd/verified', 301], $r('/verified'));
     eq(['/bd/hr', 301], $r('/hr'));
-    eq(['/sourcing/candidates?title=Security%20Architect&sub=Cyber&group=A%20-%20Security&jobUrl=https%3A%2F%2Fjobs.test%2F1', 301],
-        $r('/candidates', ['title' => 'Security Architect', 'sub' => 'Cyber', 'group' => 'A - Security', 'jobUrl' => 'https://jobs.test/1']), 'Atlas badge link (the #jd fragment stays in the browser)');
-    eq(['/sourcing/lists', 301], $r('/lists'));
+    eq(['/sourcing/new?title=Security%20Architect&sub=Cyber&group=A%20-%20Security&jobUrl=https%3A%2F%2Fjobs.test%2F1', 301],
+        $r('/candidates', ['title' => 'Security Architect', 'sub' => 'Cyber', 'group' => 'A - Security', 'jobUrl' => 'https://jobs.test/1']), 'old Atlas badge link -> a new search');
+    eq(['/sourcing/searches', 301], $r('/lists'));
+    eq(['/sourcing/new?jobUrl=https%3A%2F%2Fjobs.test%2F1', 301], $r('/sourcing/candidates', ['jobUrl' => 'https://jobs.test/1']), 'old Candidates screen');
+    eq(['/sourcing/searches', 301], $r('/sourcing/lists'), 'old Lists screen');
+    // one search: its own page, but not a sub-tab (not remembered)
+    eq('search', Nav::pageFor('/sourcing/search'));
     eq(['/dashboard?c=cam_it000001%2Ccam_hr000001&p=30', 301], $r('/outreach', ['c' => 'cam_it000001,cam_hr000001', 'p' => '30']), 'campaign picker state kept');
     eq(['/dashboard', 301], $r('/outreach'));
     eq(['/calls/tasks', 301], $r('/calls'));
@@ -77,7 +81,7 @@ test('nav: old URLs redirect 301 to the new ones, keeping their query (campaign 
     eq(['/bd/signals', 301], Nav::redirect('/signals', [], $c['STORAGE_DIR'], null, $c));
     // links app.js builds use the new paths
     $js = (string) file_get_contents(__DIR__ . '/../public/assets/app.js');
-    ok(str_contains($js, 'return "/sourcing/candidates" + ') && str_contains($js, 'replaceState(null, "", "/dashboard" + d.selection.query)'));
+    ok(str_contains($js, 'return "/sourcing/new" + ') && str_contains($js, 'replaceState(null, "", "/dashboard" + d.selection.query)'));
     foreach (['"/outreach', '"/candidates', '"/calls?sub', '"/calls" +'] as $old) ok(!str_contains($js, $old), "no old link $old in app.js");
 });
 
@@ -87,21 +91,19 @@ test('nav: a top tab opens its last-used sub-tab, remembered per user (first one
     eq('/bd/signals', Nav::href('bd', $dir, 'jp@x.test', $c));
     eq(['/bd/signals', 302], Nav::redirect('/', [], $dir, 'jp@x.test', $c));
     t_nav_get($c, '/bd/hr');
-    t_nav_get($c, '/sourcing/lists');
+    t_nav_get($c, '/sourcing/research');
+    t_nav_get($c, '/sourcing/search?id=s20261201000000abcd');
     t_nav_get($c, '/calls/manual');
-    eq(['/bd/hr', '/sourcing/lists', '/calls/manual'], [Nav::href('bd', $dir, 'jp@x.test', $c), Nav::href('sourcing', $dir, 'jp@x.test', $c), Nav::href('calls', $dir, 'jp@x.test', $c)]);
+    eq(['/bd/hr', '/sourcing/research', '/calls/manual'], [Nav::href('bd', $dir, 'jp@x.test', $c), Nav::href('sourcing', $dir, 'jp@x.test', $c), Nav::href('calls', $dir, 'jp@x.test', $c)]);
     eq(['/bd/hr', 302], Nav::redirect('/', [], $dir, 'jp@x.test', $c), '/ opens Business Development where you left it');
     eq(['/bd/hr', 302], Nav::redirect('/bd', [], $dir, 'jp@x.test', $c));
-    eq(['/sourcing/lists', 302], Nav::redirect('/sourcing', [], $dir, 'jp@x.test', $c));
+    eq(['/sourcing/research', 302], Nav::redirect('/sourcing', [], $dir, 'jp@x.test', $c));
     eq('/bd/signals', Nav::href('bd', $dir, 'haseeb@x.test', $c), 'per user');
     $html = Views::shell('dashboard', ['email' => 'jp@x.test', 'name' => 'JP'], $c);
     ok(str_contains($html, '<a href="/bd/hr" class="sd-top-tab sd-top-tab-strong" data-top="bd">') && str_contains($html, '<a href="/calls/manual" class="sd-top-tab sd-top-tab-strong" data-top="calls">'), 'top tabs link to the remembered sub-tab');
     $raw = (string) file_get_contents("$dir/" . Nav::FILE);
     ok(!str_contains($raw, 'jp@x.test'), 'stored under a hash, not the email');
-    // Lists hidden (Atlas off): the memory falls back to the first sub-tab
-    $noAtlas = t_nav_config($dir, 'mock', 'off');
-    eq('/sourcing/candidates', Nav::href('sourcing', $dir, 'jp@x.test', $noAtlas));
-    ok(!str_contains(Views::shell('candidates', ['email' => 'jp@x.test', 'name' => 'JP'], $noAtlas), '/sourcing/lists'), 'no Lists sub-tab without Atlas');
+    eq('/sourcing/searches', Nav::href('sourcing', $dir, 'haseeb@x.test', $c), 'first sourcing sub-tab the first time');
     // visiting a page that has no sub-tabs changes nothing
     $before = $raw;
     t_nav_get($c, '/dashboard');

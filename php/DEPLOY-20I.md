@@ -141,16 +141,49 @@ Five top tabs; the ones with sections show them as a row of pill tabs under the 
 | Top tab | Sub-tabs (address) |
 |---|---|
 | **Business Development** | Signals `/bd/signals` · Verified `/bd/verified` · HR signals `/bd/hr` |
-| **Candidate Sourcing** | Candidates `/sourcing/candidates` · Lists `/sourcing/lists` (Lists only when Atlas is on) |
+| **Candidate Sourcing** | Searches `/sourcing/searches` · New search `/sourcing/new` · LinkedIn research `/sourcing/research` · Settings `/sourcing/settings` (one search: `/sourcing/search?id=…`) |
 | **Dashboard** | `/dashboard` (the former Outreach page, same content) |
 | **Calls** (badge: open call + manual tasks) | Call tasks `/calls/tasks` · Manual tasks `/calls/manual` |
 | **Inbox** (badge: unread conversations) | `/inbox` |
 
 Dashboard, Calls and Inbox appear when lemlist is on. Clicking a top tab opens the sub-tab you used last (remembered per user on the server, `storage/nav-prefs.json`, keyed by a hash of the login); the first time it opens the first one. `/` opens Business Development the same way.
 
-Old links keep working with a permanent redirect (301), query included: `/signals`, `/verified`, `/hr` → `/bd/…`; `/candidates`, `/lists` → `/sourcing/…` (Atlas badge links on signal cards included); `/outreach?c=…&p=…` → `/dashboard?c=…&p=…`; `/calls` → `/calls/tasks`, `/calls?sub=manual` → `/calls/manual`, `/calls?sub=inbox` → `/inbox`.
+Old links keep working with a permanent redirect (301), query included: `/signals`, `/verified`, `/hr` → `/bd/…`; `/candidates` and the old `/sourcing/candidates` → `/sourcing/new`, `/lists` and `/sourcing/lists` → `/sourcing/searches`; `/outreach?c=…&p=…` → `/dashboard?c=…&p=…`; `/calls` → `/calls/tasks`, `/calls?sub=manual` → `/calls/manual`, `/calls?sub=inbox` → `/inbox`.
 
 The Inbox badge (new replies only, see the Inbox section) is counted from lemlist at most every 2 minutes (and at once after a reply webhook), cached in `storage/inbox-unread.json` (a number only), so the top bar never waits for lemlist.
+
+## Candidate Sourcing (since 7 Dec 2026)
+
+Replaces the old Candidates and Lists screens. **Nothing here ever contacts a candidate.** Everything is behind switches in `config.php`:
+
+| Switch | Default | What it does |
+|---|---|---|
+| `ANTHROPIC_BACKEND` | `off` | Must be **`anthropic`** (with `ANTHROPIC_API_KEY`): Claude reads the job ad and scores profiles. Without it no search can start. Spend counts towards `ANTHROPIC_MONTHLY_LIMIT_EUR` too. |
+| `SOURCING_WRITES` + `ATLAS_WRITES` | `off` | Both `on`: **Approve → Atlas** reveals email + mobile with Prospeo (≈11 credits, the only place phones are revealed), finds or creates the person in Atlas, adds them to the chosen Atlas job (first stage) and adds a note. Otherwise Approve only shows what it would do. |
+| `SOURCING_SHAREPOINT` | `off` | `on`: each search's Excel file is saved to SharePoint, site "Swooscale Hub", library "Documents", folder `SOURCING_FOLDER` (default `Searches`), with the same app credentials as the workbook. `off`: download button only. |
+| `SOURCING_MAX_CLAUDE_EUR`, `SOURCING_MAX_PROSPEO_CREDITS` | 1, 8 | Default limits per search (Settings can change them). |
+
+**Flow.** New search → paste the job URL (if the page can't be read, e.g. LinkedIn, paste the text) → Claude proposes a **brief** (title, company, office, office days, must-haves with a check type, nice-to-haves, languages, seniority, search titles) → edit it (Permanent/Freelance, Atlas job, distance limit ≤ the default, must-haves and "allow unverified") → **Start search**. The search runs in steps while the page is open, and on the cron below:
+
+1. **Prospeo** people search (titles, location Belgium), pages of 25 until ~150 profiles, the per-search credit limit or the daily cap. Search only, no reveals.
+2. **Atlas pool** (read-only): people whose current title matches (title index), up to 40.
+3. Duplicates merged by LinkedIn URL, then name + company.
+4. **Rules**, each exclusion with its reason: earlier search for the same Atlas job · already in the Atlas job (any stage, rejected too) · outside Belgium or beyond the distance limit (straight line, bundled `private/be-places.json`; unknown location = kept, flag "Location unverified") · Permanent: freelancers, self-employed, interim, own BV, founders excluded (unclear = "Freelance status unclear"); Freelance: employees excluded · employees of a SwooScale client (Settings) are **held back** (Release button).
+5. **Claude scoring** in batches of 20 (score, one-line reason, skills, years, Dutch/French/English, employment). Must-haves are gates: missing = excluded; not visible = excluded unless "allow unverified" (then flag "Unverified – confirm on call"). The server drops anything the profile does not show (skills not on the profile, years without dates, "met" without a quote). Over the Claude budget: the rest stay unscored and flagged.
+
+**Excel file** (one per search, rebuilt after approvals): `<Company> - <Job title> - <YYYY-MM-DD>.xlsx`, sheets Candidates, Excluded - held back, Notes (brief, searches, rules, counts, Prospeo credits, Claude €).
+
+**SharePoint permission.** The Signal Desk app registration already has **Sites.Selected** with the **write** role on "Swooscale Hub" (used for the workbook); that is enough for `PUT …/root:/Searches/<file>.xlsx:/content`. If the upload answers 403 the search page says so; a Global Admin then grants: `POST https://graph.microsoft.com/v1.0/sites/{site-id}/permissions` with `{"roles":["write"],"grantedToIdentities":[{"application":{"id":"<client id>","displayName":"Signal Desk"}}]}`. The Searches folder is created by the first upload. Signal Desk never writes any other file in SharePoint (and never the master workbook) this way.
+
+**LinkedIn research queue** `/sourcing/research`: searches marked "Waiting for LinkedIn research" (on by default) with their brief, rules, clients and everyone already found; an **Add candidate** form (plain labelled inputs, for a Claude-in-Chrome task) runs each person through the same rules and scoring. Never reveals phones. **Research done** removes the search from the queue.
+
+**Cron** (My20i → Scheduled Tasks, every 5 or 15 minutes): `php /home/sites/<site>/<private folder>/bin/sourcing-run.php` carries running searches on when nobody has the page open.
+
+**Storage.** `storage/sourcing/<id>.json` (one per search; names, LinkedIn URLs, locations, profile summaries and, after approval, email + phone), `storage/sourcing/index.json`, `storage/sourcing-settings.json`, `storage/sourcing-limits.json`. Searches older than 12 months are deleted automatically. The audit log has ids and counts only.
+
+**Atlas writes allowed for this** (guard in `Atlas.php`): `POST /api/v1/people` (names, adding user, source `signal-desk`, email/phone/LinkedIn identities, headline, location) and `POST /api/v1/projects/{id}/candidates` with `{personId}` only. No edits, deletes or stage moves. Each approval records its steps, so a double click or a retry never adds twice.
+
+Places data: GeoNames postal codes (CC BY 4.0, download.geonames.org).
 
 ## Candidate Desk (Atlas)
 
@@ -558,6 +591,7 @@ No link: the button is greyed out with the tooltip "No job link for this lead". 
 
 **Job URL keys:** LinkedIn job links are matched by their numeric job id. Indeed links by their job key (`jk`). All other sites by the full URL with tracking parameters (`utm_*`, `gclid`, `fbclid`, `trk`, `refId`, `trackingId`…) removed, so different `?id=` jobs stay different.
 | anything else | **never**. Headers are never written. |
+| SharePoint `Searches` folder | Candidate Sourcing Excel files only (`SOURCING_SHAREPOINT` = `on`); never the master workbook |
 
 Rejections are stored only in `storage/rejections.json`, never in the workbook. **Back up that file** if you move servers. Every write is logged in `storage/audit.log`.
 

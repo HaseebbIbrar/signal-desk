@@ -1,9 +1,11 @@
 <?php
 // Candidate Desk: Atlas (recruitwithatlas.com) candidate lists, READ-ONLY.
 //
-//   AtlasGuard        GET allowlist + exactly TWO writes (approved 2026-11-27, behind ATLAS_WRITES, default off):
-//                       PUT /api/v1/people/notes {personId, note, ownerEmail} · POST /api/v1/tasks {content, dueDate, ownerId, personId}.
-//                       Anything else (edits, deletes, lists, stages, new people) is refused before a request is made.
+//   AtlasGuard        GET allowlist + exactly FOUR writes (behind ATLAS_WRITES, default off):
+//                       PUT /api/v1/people/notes {personId, note, ownerEmail} · POST /api/v1/tasks {content, dueDate, ownerId, personId}
+//                       (approved 2026-11-27) · POST /api/v1/people (create a person) · POST /api/v1/projects/{id}/candidates {personId}
+//                       (Candidate Sourcing "Approve → Atlas", approved 2026-12-07, also behind SOURCING_WRITES).
+//                       Anything else (edits, deletes, lists, stage moves, rejections) is refused before a request is made.
 //   AtlasClient       curl, Bearer key, timeouts, 429 handling (retryAfterSec / RateLimit-Reset / Retry-After),
 //                     audit log of method + endpoint pattern + status only (no ids, no personal data).
 //   ListMap           storage/atlas-list-map.json (editable): Role Sub-Group / title keywords / Role Group -> list family.
@@ -13,6 +15,15 @@
 declare(strict_types=1);
 
 namespace SignalDesk;
+
+/** POST /api/v1/people found the person already (409 Conflict): the existing person's id. */
+final class AtlasConflict extends AppError
+{
+    public function __construct(public readonly string $personId)
+    {
+        parent::__construct(409, 'ATLAS_CONFLICT', 'This person is already in Atlas');
+    }
+}
 
 final class AtlasRateLimited extends AppError
 {
@@ -37,6 +48,8 @@ final class AtlasGuard
         '/api/v1/users' => '#^/api/v1/users$#',
         // Outreach "From reach to business" (approved 2026-11-13): new jobs, deals, new clients. GET only.
         '/api/v1/projects' => '#^/api/v1/projects$#',
+        // Candidate Sourcing (2026-12-07): who is already in an Atlas job (read-only)
+        '/api/v1/projects/{id}/candidates' => '#^/api/v1/projects/' . self::UUID . '/candidates$#',
         '/api/v1/opportunities' => '#^/api/v1/opportunities$#',
         '/api/v1/opportunities/{id}' => '#^/api/v1/opportunities/' . self::UUID . '$#',
         '/api/v1/placements' => '#^/api/v1/placements$#',
@@ -54,23 +67,35 @@ final class AtlasGuard
         throw new ForbiddenWriteError('Refused: this Atlas endpoint is not on the read-only allowlist');
     }
 
-    /** "METHOD path" => regex. The ONLY writes the app can ever send to Atlas. */
+    /** label => [method, regex]. The ONLY writes the app can ever send to Atlas. */
     private const WRITES = [
-        'PUT /api/v1/people/notes' => '#^/api/v1/people/notes$#',
-        'POST /api/v1/tasks' => '#^/api/v1/tasks$#',
+        'PUT /api/v1/people/notes' => ['PUT', '#^/api/v1/people/notes$#'],
+        'POST /api/v1/tasks' => ['POST', '#^/api/v1/tasks$#'],
+        'POST /api/v1/people' => ['POST', '#^/api/v1/people$#'],
+        'POST /api/v1/projects/{id}/candidates' => ['POST', '#^/api/v1/projects/' . self::UUID . '/candidates$#'],
     ];
+    private const PERSON_KEYS = ['addedByEmail', 'firstName', 'headline', 'identities', 'lastName', 'location', 'source'];
 
-    /** A write: one of the two allowed endpoints, with exactly the allowed body. @return string the endpoint label (for logs) */
+    /** A write: one of the allowed endpoints, with exactly the allowed body. @return string the endpoint label (for logs, no ids) */
     public static function assertWrite(string $method, string $path, array $body): string
     {
-        $op = strtoupper($method) . ' ' . $path;
-        if (!isset(self::WRITES[$op]) || !preg_match(self::WRITES[$op], $path)) {
-            throw new ForbiddenWriteError("Refused: Signal Desk never sends $op to Atlas (only a person note and a task)");
+        $m = strtoupper($method);
+        $op = null;
+        foreach (self::WRITES as $label => [$wm, $re]) if ($wm === $m && preg_match($re, $path)) { $op = $label; break; }
+        if ($op === null) {
+            throw new ForbiddenWriteError("Refused: Signal Desk never sends $m $path to Atlas (only a person note, a task, a new person and adding a person to a job)");
         }
         $keys = array_keys($body);
         sort($keys);
         $text = fn ($v, int $max) => is_string($v) && trim($v) !== '' && mb_strlen($v) <= $max;
-        if ($op === 'PUT /api/v1/people/notes') {
+        if ($op === 'POST /api/v1/projects/{id}/candidates') {
+            // exactly one known person, no stage or status: Atlas puts them in the first stage. Never a stage move.
+            if ($keys !== ['personId'] || !self::isUuid((string) $body['personId'])) {
+                throw new ForbiddenWriteError('Refused: adding to an Atlas job is {personId} only (no stage, no status)');
+            }
+        } elseif ($op === 'POST /api/v1/people') {
+            self::assertNewPerson($body, $keys);
+        } elseif ($op === 'PUT /api/v1/people/notes') {
             // a note on ONE known person (by id, never by email: no guessing), written as a known Atlas user
             if ($keys !== ['note', 'ownerEmail', 'personId'] || !self::isUuid((string) $body['personId']) || !$text($body['note'], 16384)
                 || !filter_var($body['ownerEmail'], FILTER_VALIDATE_EMAIL)) {
@@ -83,6 +108,32 @@ final class AtlasGuard
             }
         }
         return $op;
+    }
+
+    /** A new person: names, the adding user, our source id, identities (email / phone / LinkedIn), headline, location. Nothing else. */
+    private static function assertNewPerson(array $b, array $keys): void
+    {
+        $bad = fn (string $why) => throw new ForbiddenWriteError('Refused: a new Atlas person ' . $why);
+        if (array_diff($keys, self::PERSON_KEYS)) $bad('may only have ' . implode(', ', self::PERSON_KEYS));
+        foreach (['firstName', 'lastName'] as $k) if (isset($b[$k]) && $b[$k] !== null && (!is_string($b[$k]) || mb_strlen($b[$k]) > 120)) $bad("needs a short $k");
+        if (!filter_var($b['addedByEmail'] ?? '', FILTER_VALIDATE_EMAIL)) $bad('needs addedByEmail (an Atlas user)');
+        $src = $b['source'] ?? null;
+        if (!is_array($src) || array_keys($src) !== ['system', 'externalId'] || $src['system'] !== 'signal-desk' || !preg_match('/^[a-z0-9-]{8,80}$/', (string) $src['externalId'])) {
+            $bad('needs source {system: signal-desk, externalId}');
+        }
+        $ids = $b['identities'] ?? null;
+        if (!is_array($ids) || !$ids || count($ids) > 3 || !array_is_list($ids)) $bad('needs 1 to 3 identities');
+        foreach ($ids as $i) {
+            if (!is_array($i) || array_keys($i) !== ['type', 'value'] || !in_array($i['type'], ['email', 'phone', 'linkedin'], true) || !is_string($i['value'])
+                || $i['value'] === '' || mb_strlen($i['value']) > 300) $bad('identity is {type: email|phone|linkedin, value}');
+        }
+        if (isset($b['headline'])) {
+            $h = $b['headline'];
+            if (!is_array($h) || array_diff(array_keys($h), ['role', 'company']) || array_filter($h, fn ($v) => !is_string($v) || mb_strlen($v) > 200)) $bad('headline is {role, company}');
+        }
+        if (isset($b['location']) && (!is_array($b['location']) || array_keys($b['location']) !== ['name'] || !is_string($b['location']['name']) || mb_strlen($b['location']['name']) > 200)) {
+            $bad('location is {name}');
+        }
     }
 
     public static function isUuid(string $s): bool
@@ -167,6 +218,10 @@ final class AtlasClient
         if ($s === 401 || $s === 403) throw new AppError(403, 'ATLAS_READ_ONLY', 'Atlas refused the write (HTTP ' . $s . '): the API key in config.php cannot write. Give it read-write scope in Atlas (Settings → Developers → API keys).');
         if ($s === 429) throw new AtlasRateLimited(60);
         $msg = json_decode($res['body'], true);
+        if ($s === 409 && $op === 'POST /api/v1/people') {
+            $pid = is_array($msg) ? (string) ($msg['personId'] ?? $msg['data']['personId'] ?? $msg['error']['personId'] ?? $msg['existingPersonId'] ?? '') : '';
+            if (AtlasGuard::isUuid($pid)) throw new AtlasConflict($pid);
+        }
         $why = is_array($msg) ? (string) ($msg['error']['message'] ?? $msg['message'] ?? $msg['error'] ?? '') : '';
         throw new UpstreamError('Atlas error ' . $s . ($why !== '' ? ': ' . mb_substr($why, 0, 160) : ''));
     }
@@ -1205,6 +1260,8 @@ final class MockAtlas
     public bool $readOnly = false;
     public int $failWrites = 0;
     public array $users = [];
+    /** project id => [[personId, stage, rejectedAt]] (Candidate Sourcing) */
+    public array $projectCandidates = [];
 
     /** Test helper: a person with an email and/or LinkedIn URL. */
     public function addPerson(string $id, string $first, string $last, ?string $email, ?string $linkedin = null): void
@@ -1226,6 +1283,21 @@ final class MockAtlas
             if ($this->failWrites > 0) return ['status' => $this->failWrites, 'headers' => [], 'body' => '{"status":"error","error":"Something went wrong"}'];
             $id = self::uuid('w-' . count($this->writes));
             if (($u['path'] ?? '') === '/api/v1/people/notes') return ['status' => 201, 'headers' => [], 'body' => json_encode(['status' => 'success', 'data' => ['id' => $id, 'personId' => $b['personId'] ?? null, 'type' => 'manual']])];
+            if (($u['path'] ?? '') === '/api/v1/people') {
+                foreach ($b['identities'] ?? [] as $want) foreach ($this->people as $p) foreach ($p['identities'] as $idn) {
+                    if ($idn['type'] === $want['type'] && strcasecmp(rtrim($idn['value'], '/'), rtrim((string) $want['value'], '/')) === 0) {
+                        return ['status' => 409, 'headers' => [], 'body' => json_encode(['status' => 'error', 'error' => 'Conflict', 'conflictType' => 'identity', 'personId' => $p['id']])];
+                    }
+                }
+                $pid = self::uuid('new-person-' . ($b['source']['externalId'] ?? count($this->writes)));
+                $this->addPerson($pid, (string) ($b['firstName'] ?? ''), (string) ($b['lastName'] ?? ''), null);
+                $this->people[$pid]['identities'] = array_map(fn ($i) => $i + ['isPersonal' => false, 'isPrimary' => false], $b['identities'] ?? []);
+                return ['status' => 201, 'headers' => [], 'body' => json_encode(['status' => 'success', 'data' => ['personId' => $pid, 'created' => true]])];
+            }
+            if (preg_match('~^/api/v1/projects/([^/]+)/candidates$~', $u['path'] ?? '', $mm)) {
+                $this->projectCandidates[$mm[1]][] = ['personId' => (string) $b['personId'], 'stage' => 'Sourced', 'rejectedAt' => null];
+                return ['status' => 201, 'headers' => [], 'body' => json_encode(['status' => 'success', 'data' => [['id' => $id, 'personId' => $b['personId'], 'projectId' => $mm[1], 'statusId' => self::uuid('status-1')]]])];
+            }
             if (($u['path'] ?? '') === '/api/v1/tasks') return ['status' => 201, 'headers' => [], 'body' => json_encode(['status' => 'success', 'data' => ['id' => $id, 'content' => $b['content'] ?? '', 'dueDate' => $b['dueDate'] ?? null]])];
             return ['status' => 404, 'headers' => [], 'body' => '{"status":"error","error":"Not found"}'];
         }
@@ -1303,6 +1375,17 @@ final class MockAtlas
         }
         // business events for Outreach (fictional; companies match the mock lemlist leads)
         $recent = gmdate('Y-m-d\TH:i:s\Z', time() - 2 * 86400);
+        if (preg_match('~^/api/v1/projects/([^/]+)/candidates$~', $path, $m)) {
+            $rows = [];
+            foreach ($this->projectCandidates[$m[1]] ?? [] as $i => $c) {
+                $p = $this->people[$c['personId']] ?? ['id' => $c['personId'], 'firstName' => '', 'lastName' => '', 'identities' => []];
+                $rows[] = ['id' => self::uuid("pc-{$m[1]}-$i"), 'person' => ['id' => $p['id'], 'firstName' => $p['firstName'], 'lastName' => $p['lastName'],
+                    'identities' => ($q['expand'] ?? '') === 'identities' ? $p['identities'] : []], 'stage' => ['name' => $c['stage']], 'rejectedAt' => $c['rejectedAt']];
+            }
+            $r = $paged($rows);
+            $r['pagination']['hasMore'] = $page < $r['pagination']['totalPages'];
+            return $ok($r);
+        }
         if ($path === '/api/v1/projects') return $ok($paged([['id' => self::uuid('proj-1'), 'jobRole' => 'Security Architect', 'company' => ['id' => self::uuid('co-1'), 'name' => 'Example MSSP NV'], 'createdAt' => $recent],
             ['id' => self::uuid('proj-2'), 'jobRole' => 'Talent pool', 'company' => null, 'createdAt' => $recent]]));
         if ($path === '/api/v1/opportunities') return $ok($paged([['id' => self::uuid('opp-1'), 'name' => 'Meet NV deal', 'status' => 'won', 'updatedAt' => $recent]]));
