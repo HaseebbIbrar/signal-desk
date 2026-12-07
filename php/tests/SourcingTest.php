@@ -114,7 +114,10 @@ function t_src_run(Sourcing $s, array $edit = []): string
     $brief = $v['search']['brief'];
     foreach ($brief['mustHaves'] as &$m) if ($m['check'] === 'language') $m['allowUnverified'] = true;
     unset($m);
+    $limits = $edit['limits'] ?? null;
+    unset($edit['limits']);
     $s->save($id, $edit + ['brief' => $brief]);
+    if ($limits) (new \ReflectionProperty($s, 'store'))->getValue($s)->update($id, function ($x) use ($limits) { $x['limits'] = $limits; return $x; });
     $s->start($id);
     for ($i = 0; $i < 40; $i++) {
         $st = $s->step($id)['search']['status'];
@@ -184,13 +187,15 @@ test('sourcing: every rule gives a reason (distance, abroad, freelance, founder,
         'candidates' => [['name' => 'Kim Earlier', 'linkedin' => 'https://www.linkedin.com/in/kim-earlier', 'status' => 'shortlist']], 'file' => null, 'research' => ['waiting' => false], 'contract' => 'permanent']);
     $id = t_src_run($s);
     $v = $s->view($id);
-    eq('done', $v['search']['status']);
+    eq('linkedin', $v['search']['status'], 'Atlas + Prospeo finished; the shortlist waits for the LinkedIn check');
     eq(11, count($v['candidates']), 'p12 merged into p1 (same name + company)');
     $a = t_src_by($v, 'Alice Janssens');
     eq('shortlist', $a['status']);
     ok($a['distanceKm'] !== null && $a['distanceKm'] < 5, 'Ghent office, Ghent home');
     eq('Likely (lives in Flanders, confirm)', $a['dutch']);
-    ok(in_array('Unverified – confirm on call: Dutch', $a['flags'], true), 'Dutch allowed unverified');
+    ok(in_array('Unverified – check on LinkedIn: Dutch', $a['flags'], true), 'Dutch not visible: kept, to check on LinkedIn');
+    eq('unverified', $a['mustHaves'][2]['status']);
+    eq(80, $a['score'], '"allow unverified" must-haves cost no points');
     eq(11, $a['years']);
     eq(['Python', 'Airflow'], $a['skills']);
     eq('Employee', $a['employment']);
@@ -203,10 +208,12 @@ test('sourcing: every rule gives a reason (distance, abroad, freelance, founder,
     $g = t_src_by($v, 'Gina Smets');
     eq('shortlist', $g['status']);
     ok(in_array('Location unverified', $g['flags'], true), 'unknown location kept + flagged');
-    eq('Must-have not visible on the profile: Python', t_src_by($v, 'Hugo Claes')['why']);
+    eq('Score 55 below the minimum (60)', t_src_by($v, 'Hugo Claes')['why'], 'Python not visible does not exclude; the low score does');
+    ok(in_array('Unverified – check on LinkedIn: Python', t_src_by($v, 'Hugo Claes')['flags'], true));
     eq('Missing must-have: 5 years experience', t_src_by($v, 'Ivy Goossens')['why']);
-    eq('Already in the Atlas job (rejected)', t_src_by($v, 'Jan Already')['why']);
-    eq('Already in an earlier search for this Atlas job (2026-11-01)', t_src_by($v, 'Kim Earlier')['why']);
+    eq('Already in Atlas job (Rejected)', t_src_by($v, 'Jan Already')['why']);
+    eq('Already found in search Data Engineer – Example MSSP NV on 2026-11-01', t_src_by($v, 'Kim Earlier')['why']);
+    eq(null, t_src_by($v, 'Kim Earlier')['score'], 'known people are never scored');
     // excluded people are never scored; no reveal happened
     eq(null, t_src_by($v, 'Bob Visser')['score']);
     eq(0, $pros->count('/enrich-person'));
@@ -219,13 +226,37 @@ test('sourcing: every rule gives a reason (distance, abroad, freelance, founder,
     eq('shortlist', t_src_by($v, 'Eve Maes')['status']);
 });
 
-test('sourcing: a must-have without "allow unverified" excludes when not visible; freelance search wants freelancers', function () {
+test('sourcing: a must-have not visible is kept as "Unverified – check on LinkedIn" (small score cost); the LinkedIn check decides; freelance search wants freelancers', function () {
     [$s] = t_src();
     $v = $s->createBrief('https://jobs.example.test/x', t_src_ad());
     $id = $v['search']['id'];
     $s->start($id);
     for ($i = 0; $i < 40 && $s->step($id)['search']['status'] === 'running'; $i++);
-    eq('Must-have not visible on the profile: Dutch', t_src_by($s->view($id), 'Alice Janssens')['why']);
+    $v = $s->view($id);
+    $a = t_src_by($v, 'Alice Janssens');
+    eq('shortlist', $a['status'], 'Dutch not visible on Prospeo no longer excludes');
+    eq('', $a['why']);
+    eq(75, $a['score'], '80 minus 5 for one unverified must-have');
+    ok(str_contains($a['reason'], '(−5: 1 must-have unverified)'), $a['reason']);
+    ok(in_array('Unverified – check on LinkedIn: Dutch', $a['flags'], true));
+    eq('Missing must-have: 5 years experience', t_src_by($v, 'Ivy Goossens')['why'], 'a clear contradiction still excludes straight away');
+    $item = array_values(array_filter($s->researchQueue()['searches'][0]['verify'], fn ($c) => $c['name'] === 'Alice Janssens'))[0];
+    eq(['Dutch'], $item['unverified'], 'the research page shows what to check');
+    // LinkedIn shows Dutch -> kept, must-have met, no score cost
+    $base = ['id' => $id, 'title' => 'Data Engineer', 'company' => 'Acme NV', 'location' => 'Ghent, Belgium', 'employment' => 'permanent', 'years' => '11', 'skills' => 'Python, Airflow'];
+    $r = $s->verify($id, $a['id'], $base + ['dutch' => 'Nederlands (moedertaal) under Languages']);
+    $a = t_src_by($r, 'Alice Janssens');
+    eq('shortlist', $a['status']);
+    eq('met', $a['mustHaves'][2]['status']);
+    eq(95, $a['score'], 'Dutch now met (mock: +15), no unverified cost');
+    ok(!in_array('Unverified – check on LinkedIn: Dutch', $a['flags'], true), 'flag gone after the check');
+    // LinkedIn does not show Dutch either -> clearly absent: excluded, the best reserve moves up
+    $g = t_src_by($r, 'Gina Smets');
+    ok(in_array('Unverified – check on LinkedIn: Dutch', $g['flags'], true));
+    $r = $s->verify($id, $g['id'], $base + ['company' => 'Smets BV']);
+    $g = t_src_by($r, 'Gina Smets');
+    eq('excluded', $g['status']);
+    eq('Must-have not on the LinkedIn profile: Dutch', $g['why']);
 
     $search = ['contract' => 'freelance', 'brief' => ['mustHaves' => []]];
     $c = Sourcing::candidate(['source' => 'prospeo', 'name' => 'Free Lancer', 'profile' => 'Current: Freelance Data Engineer']) + [];
@@ -251,27 +282,36 @@ test('sourcing scoring never invents: skills not in the profile, years without d
     eq('Unknown', $c['dutch'], 'the AI says Dutch is listed but the profile only lists English');
     eq('Listed on profile', $c['english']);
     eq('Likely (lives in Wallonia, confirm)', $c['french']);
-    eq('not_visible', $c['mustHaves'][0]['status']);
-    ok(in_array('Unverified – confirm on call: Kubernetes', $c['flags'], true));
+    eq('unverified', $c['mustHaves'][0]['status']);
+    ok(in_array('Unverified – check on LinkedIn: Kubernetes', $c['flags'], true));
+    eq(100, $c['score'], '"allow unverified": no score cost');
     ok(in_array('Freelance status unclear', $c['flags'], true));
     eq('shortlist', $c['status']);
 });
 
 test('sourcing: Claude budget per search stops scoring (people kept, flagged "Not scored"); Prospeo credit limit stops paging', function () {
-    [$s2, , $pros] = t_src([], array_map(fn ($i) => t_pp("q$i", "Person $i", 'Data Engineer', "Co $i", 'Ghent', 'Belgium', 2015, 'Python'), range(1, 80)));
+    $many = array_map(fn ($i) => t_pp("q$i", "Person $i", 'Data Engineer', "Co $i", 'Ghent', 'Belgium', 2015, 'Python'), range(1, 80));
+    [$s2, , $pros] = t_src([], $many);
     $v = $s2->createBrief('https://jobs.example.test/x', t_src_ad());
     $sid = $v['search']['id'];
-    // limits: 2 Prospeo credits, €0.015 of Claude (the brief already cost €0.01)
-    (new \ReflectionProperty($s2, 'store'))->getValue($s2)->update($sid, function ($x) { $x['limits'] = ['maxClaudeEur' => 0.015, 'maxProspeoCredits' => 2]; return $x; });
+    // limit: €0.015 of Claude (the brief already cost €0.01): the first scoring batch does not fit
+    (new \ReflectionProperty($s2, 'store'))->getValue($s2)->update($sid, function ($x) { $x['limits'] = ['maxClaudeEur' => 0.015, 'maxProspeoCredits' => 8]; return $x; });
     $s2->start($sid);
     for ($i = 0; $i < 40 && $s2->step($sid)['search']['status'] === 'running'; $i++);
     $v = $s2->view($sid);
-    eq(2, $pros->count('/search-person'));
-    eq(50, count($v['candidates']));
-    eq(2, $v['search']['usage']['prospeoCredits']);
+    eq(1, $pros->count('/search-person'), 'no more pages: nothing more can be scored');
+    eq(25, count($v['candidates']));
     $flagged = array_filter($v['candidates'], fn ($c) => (bool) array_filter($c['flags'], fn ($f) => str_starts_with($f, 'Not scored: the Claude budget')));
-    eq(50, count($flagged));
-    ok(in_array('Claude budget for this search reached: 50 people not scored', $v['search']['log'], true));
+    eq(25, count($flagged));
+    eq(['excluded'], array_values(array_unique(array_column($v['candidates'], 'status'))), 'not scored = not qualified (kept in the Excluded tab)');
+    ok(in_array('Claude budget for this search reached: 25 people not scored', $v['search']['log'], true));
+    // Prospeo credit limit: 2 pages, then stop (200 needed, so the target does not stop it first)
+    [$s3, , $pros3] = t_src([], $many);
+    $id3 = t_src_run($s3, ['needed' => 200, 'limits' => ['maxClaudeEur' => 1.0, 'maxProspeoCredits' => 2]]);
+    $v3 = $s3->view($id3);
+    eq(2, $v3['search']['usage']['prospeoCredits']);
+    eq(50, count($v3['candidates']));
+    eq(2, $pros3->count('/search-person'));
 });
 
 test('atlas guard (sourcing): create person + add to job allowed with exact bodies; stage moves, edits, deletes refused', function () {
@@ -382,9 +422,9 @@ test('sourcing Excel: file name, three sheets (Candidates with Score last, Exclu
     eq('Example MSSP NV - Data Engineer - ' . gmdate('Y-m-d') . '.xlsx', $x['name']);
     $b = $x['bytes'];
     eq("PK\x03\x04", substr($b, 0, 4));
-    foreach (['<sheet name="Candidates"', '<sheet name="Excluded - held back"', '<sheet name="Notes"'] as $want) ok(str_contains($b, $want), $want);
-    foreach (['Skills for this job', 'Distance to office (km)', 'Held back: works at client (ML6)',
-        'Already in the Atlas job (rejected)', 'Prospeo search credits', 'Claude spend', 'Must-haves', 'Location unverified'] as $want) {
+    foreach (['<sheet name="Candidates"', '<sheet name="Reserve"', '<sheet name="Excluded - held back"', '<sheet name="Notes"'] as $want) ok(str_contains($b, $want), $want);
+    foreach (['Skills for this job', 'Distance to office (km)', 'Held back: works at client (ML6)', 'LinkedIn status', 'Changes found', 'Not verified', 'Candidates needed',
+        'Already in Atlas job (Rejected)', 'Prospeo search credits', 'Claude spend', 'Must-haves', 'Location unverified', 'Excluded as already known'] as $want) {
         ok(str_contains($b, htmlspecialchars($want, ENT_XML1 | ENT_QUOTES)), "xlsx contains $want");
     }
     eq('Score', Sourcing::COLUMNS[count(Sourcing::COLUMNS) - 1]);
@@ -393,7 +433,7 @@ test('sourcing Excel: file name, three sheets (Candidates with Score last, Exclu
         file_put_contents($f, $b);
         $z = new ZipArchive();
         eq(true, $z->open($f));
-        ok($z->locateName('xl/worksheets/sheet3.xml') !== false, 'sheet3');
+        ok($z->locateName('xl/worksheets/sheet4.xml') !== false, 'sheet4');
         $z->close();
     }
     eq('C', XlsxWriter::col(2));
@@ -427,36 +467,54 @@ test('sourcing SharePoint: only .xlsx in the Searches folder (never the master w
     eq('https://swooscale.sharepoint.com/sites/shared/Documents/Searches/x.xlsx', $f['url']);
 });
 
-test('sourcing LinkedIn research queue: waiting by default, lists rules + people already found; added people get the same rules and scoring, no reveal', function () {
+test('sourcing LinkedIn research queue: waiting by default, lists rules + people already known; added people get the same rules and scoring, no reveal', function () {
     [$s, , $pros] = t_src();
     $id = t_src_run($s);
-    $q = $s->researchQueue()['searches'];
-    eq(1, count($q));
-    eq($id, $q[0]['id']);
-    ok(in_array('https://www.linkedin.com/in/bob-visser', array_column($q[0]['known'], 'linkedin'), true), 'known people listed');
-    ok((bool) array_filter($q[0]['rules'], fn ($r) => str_contains($r, 'within 120 km')), 'distance rule');
-    ok((bool) array_filter($q[0]['rules'], fn ($r) => str_contains($r, 'ML6')), 'client list');
+    $q = $s->researchQueue();
+    eq(1, count($q['searches']));
+    $w = $q['searches'][0];
+    eq($id, $w['id']);
+    eq(['date' => Sourcing::brussels(time())->format('Y-m-d'), 'opened' => 0, 'limit' => 100, 'used' => false], array_intersect_key($q['budget'], ['date' => 1, 'opened' => 1, 'limit' => 1, 'used' => 1]));
+    ok(in_array('https://www.linkedin.com/in/bob-visser', array_column($w['known'], 'linkedin'), true), 'people of this search listed');
+    ok(in_array('https://www.linkedin.com/in/example-person-005', array_column($w['known'], 'linkedin'), true), 'people in the Atlas job listed');
+    ok((bool) array_filter($w['rules'], fn ($r) => str_contains($r, 'within 120 km')), 'distance rule');
+    ok((bool) array_filter($w['rules'], fn ($r) => str_contains($r, 'ML6')), 'client list');
+    eq(['Alice Janssens', 'Gina Smets', 'Kim Earlier'], array_column($w['verify'], 'name'), 'shortlisted Atlas/Prospeo people to verify, highest score first');
     $r = $s->addResearch($id, ['name' => 'Lena Linked', 'linkedin' => 'https://www.linkedin.com/in/lena-linked/', 'company' => 'Data Co', 'title' => 'Data Engineer',
         'location' => 'Ghent, Belgium', 'years' => '8', 'dutch' => 'Profile in Dutch', 'employment' => 'Employee', 'skills' => 'Python, dbt', 'notes' => 'Job: Data Engineer at Data Co (2018 – now)']);
     $l = t_src_by($r, 'Lena Linked');
     eq('shortlist', $l['status'], json_encode($l));
     eq(['linkedin'], $l['source']);
     ok($l['score'] !== null, 'scored');
-    $r = $s->addResearch($id, ['name' => 'Bob V', 'linkedin' => 'https://www.linkedin.com/in/bob-visser', 'location' => 'Rotterdam, Netherlands']);
-    eq('Bob V is already in this search.', $r['message']);
+    ok(str_starts_with($l['linkedinStatus'], 'Verified '), 'LinkedIn-discovered people count as verified');
+    throws(fn () => $s->addResearch($id, ['name' => 'Bob V', 'linkedin' => 'https://www.linkedin.com/in/Bob-Visser?trk=x', 'location' => 'Rotterdam, Netherlands']), AppError::class,
+        'Already known – in this search (Lives outside Belgium');
+    throws(fn () => $s->addResearch($id, ['name' => 'Jan A', 'linkedin' => 'https://www.linkedin.com/in/example-person-005/']), AppError::class, 'Already known – Already in Atlas job (Rejected)');
     $r = $s->addResearch($id, ['name' => 'Far Away', 'linkedin' => 'https://www.linkedin.com/in/far-away', 'location' => 'Paris, France', 'title' => 'Data Engineer']);
     ok(str_contains($r['message'], 'outside Belgium'), $r['message']);
     throws(fn () => $s->addResearch($id, ['name' => 'X', 'linkedin' => 'https://example.com/x']), AppError::class, 'linkedin.com/in/');
     eq(0, $pros->count('/enrich-person'));
-    $s->researchDone($id);
+    // discovery finished, but Alice and Gina are not verified yet: still waiting
+    $v = $s->researchDone($id);
+    eq('linkedin', $v['search']['status']);
+    ok(str_contains($v['search']['linkedin']['text'], '3 shortlisted people still to verify'), $v['search']['linkedin']['text']);
+    foreach (['Alice Janssens', 'Gina Smets', 'Kim Earlier'] as $n) $s->verify($id, t_src_by($s->view($id), $n)['id'], ['notFound' => true]);
+    $v = $s->view($id);
+    eq('done', $v['search']['status']);
+    eq('Finished – only 4 found', $v['search']['label']);
+    eq('Not found', t_src_by($v, 'Gina Smets')['linkedinStatus']);
+    ok(in_array('Not verified on LinkedIn', t_src_by($v, 'Gina Smets')['flags'], true));
     eq([], $s->researchQueue()['searches']);
 });
 
 test('sourcing: settings (clients, distance, limits) validated; per-user hourly limiter; dashboard rows with counts', function () {
     [$s, , , $dir] = t_src(['SOURCING_MAX_CLAUDE_EUR' => '2']);
-    eq(['clients' => ['Beaulieu', 'ML6'], 'distanceKm' => 120, 'maxClaudeEur' => 2.0, 'maxProspeoCredits' => 8], $s->settings());
-    $saved = $s->saveSettings(['clients' => "Beaulieu\nML6\nAcme", 'distanceKm' => 80, 'maxClaudeEur' => 1.5, 'maxProspeoCredits' => 6]);
+    eq(['clients' => ['Beaulieu', 'ML6'], 'distanceKm' => 120, 'maxClaudeEur' => 2.0, 'maxProspeoCredits' => 8, 'minScore' => 60, 'linkedinDailyLimit' => 100], $s->settings());
+    $saved = $s->saveSettings(['clients' => "Beaulieu\nML6\nAcme", 'distanceKm' => 80, 'maxClaudeEur' => 1.5, 'maxProspeoCredits' => 6, 'minScore' => 65, 'linkedinDailyLimit' => 80]);
     eq(['Beaulieu', 'ML6', 'Acme'], $saved['clients']);
+    eq([65, 80], [$saved['minScore'], $saved['linkedinDailyLimit']]);
+    throws(fn () => $s->saveSettings(['clients' => '', 'distanceKm' => 80, 'maxClaudeEur' => 1, 'maxProspeoCredits' => 6, 'minScore' => 101]), AppError::class, 'minScore');
+    $s->saveSettings(['clients' => "Beaulieu\nML6\nAcme", 'distanceKm' => 80, 'maxClaudeEur' => 1.5, 'maxProspeoCredits' => 6, 'minScore' => 60, 'linkedinDailyLimit' => 80]);
     throws(fn () => $s->saveSettings(['clients' => '', 'distanceKm' => 900, 'maxClaudeEur' => 1, 'maxProspeoCredits' => 6]), AppError::class, 'distanceKm');
     $l = new SourcingLimiter("$dir/limits.json");
     for ($i = 0; $i < SourcingLimiter::LIMITS['brief']; $i++) $l->hit('a@x.test', 'brief');

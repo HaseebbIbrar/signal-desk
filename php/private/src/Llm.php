@@ -373,6 +373,7 @@ final class MockLlm implements Llm
                 $mh[] = ['index' => (int) $m['index'], 'status' => $st, 'evidence' => $ev];
             }
             $langs = preg_match('~^Languages: (.+)$~mi', $p, $lm) ? array_map('trim', explode(',', $lm[1])) : [];
+            if (preg_match('~^Dutch evidence: \S~mi', $p)) $langs[] = 'Dutch'; // LinkedIn check: the researcher's Dutch evidence
             $emp = 'unclear';
             $empEv = '';
             if (preg_match('~freelance|self-employed~i', $p, $em)) { $emp = 'freelance'; $empEv = $em[0]; }

@@ -10,7 +10,20 @@ final class Health
     /** @return array<int,array{0:string,1:string,2:string}> [check, status OK|WARN|FAIL, detail] */
     public static function checks(array $config, string $privateDir, string $layout, string $origin): array
     {
-        return array_merge(self::baseChecks($config, $privateDir, $layout, $origin), self::atlasChecks($config, $privateDir), self::aiChecks($config), self::prospeoChecks($config), self::lemlistChecks($config));
+        return array_merge(self::baseChecks($config, $privateDir, $layout, $origin), self::atlasChecks($config, $privateDir), self::aiChecks($config), self::prospeoChecks($config), self::lemlistChecks($config), self::sourcingChecks($config));
+    }
+
+    /** Candidate Sourcing switches and the LinkedIn task: only "set" / "missing", never the id or the token. */
+    public static function sourcingChecks(array $config): array
+    {
+        $set = fn (string $k) => ($config[$k] ?? '') !== '' ? 'set' : 'missing';
+        $task = ($config['LINKEDIN_TASK_ID'] ?? '') !== '' && ($config['LINKEDIN_TASK_TOKEN'] ?? '') !== '';
+        return [
+            ['Sourcing: Approve → Atlas', 'OK', ($config['SOURCING_WRITES'] ?? 'off') === 'on' && Atlas::writesOn($config) ? 'on' : 'preview only (SOURCING_WRITES and ATLAS_WRITES must both be on)'],
+            ['Sourcing: Excel to SharePoint', 'OK', ($config['SOURCING_SHAREPOINT'] ?? 'off') === 'on' ? 'on' : 'off (download only)'],
+            ['LINKEDIN_TASK_ID', $task ? 'OK' : 'WARN', $set('LINKEDIN_TASK_ID')],
+            ['LINKEDIN_TASK_TOKEN', $task ? 'OK' : 'WARN', $set('LINKEDIN_TASK_TOKEN') . ($task ? '' : ': Start search does not start the LinkedIn task (run bin/set-linkedin-task.php)')],
+        ];
     }
 
     /**

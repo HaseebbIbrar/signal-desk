@@ -66,7 +66,26 @@ test('Health: layout B self-test maps each HTTP result per file', function () {
 
     $html = Health::render($checks, 'B');
     ok(str_contains($html, '1 check(s) failed.'), 'summary counts the FAIL');
-    $warns = count(array_filter($checks, fn ($c) => $c[1] === 'WARN')); // 3 above + "HTTPS" (CLI is plain HTTP) + "Atlas off" + "Prospeo off" + "lemlist off"
-    eq(7, $warns);
+    $warns = count(array_filter($checks, fn ($c) => $c[1] === 'WARN')); // 3 above + "HTTPS" (CLI is plain HTTP) + "Atlas off" + "Prospeo off" + "lemlist off" + the 2 LinkedIn task keys
+    eq(9, $warns);
+    eq(['WARN', 'missing'], $byName['LINKEDIN_TASK_ID']);
+    eq('WARN', $byName['LINKEDIN_TASK_TOKEN'][0]);
+    ok(str_starts_with($byName['LINKEDIN_TASK_TOKEN'][1], 'missing'), 'only set / missing');
     ok(str_contains($html, "$warns check(s) could not be verified (WARN)"), 'summary counts the WARNs');
+});
+
+test('Health: the LinkedIn task keys show only "set" / "missing" (never the id or the token); config validates their format', function () {
+    $rows = array_column(\SignalDesk\Health::sourcingChecks(['LINKEDIN_TASK_ID' => 'trig_01TestTaskId', 'LINKEDIN_TASK_TOKEN' => 'sk-ant-oat01-TEST-not-a-real-token-000000']), null, 0);
+    eq(['LINKEDIN_TASK_ID', 'OK', 'set'], $rows['LINKEDIN_TASK_ID']);
+    eq(['LINKEDIN_TASK_TOKEN', 'OK', 'set'], $rows['LINKEDIN_TASK_TOKEN']);
+    ok(!str_contains(json_encode($rows), 'sk-ant') && !str_contains(json_encode($rows), 'trig_'), 'values never shown');
+    $base = ['APP_ENV' => 'development', 'WORKBOOK_BACKEND' => 'mock', 'APP_ORIGIN' => '', 'TIMEZONE' => '', 'AZURE_TENANT_ID' => '', 'AZURE_CLIENT_ID' => '', 'AZURE_CLIENT_SECRET' => '',
+        'GRAPH_DRIVE_ID' => '', 'GRAPH_MASTER_ITEM_ID' => '', 'GRAPH_DEV_ITEM_ID' => '', 'STORAGE_DIR' => tmpdir(),
+        'AUTH_USERS' => 'a@x.test|A|' . base64_encode(password_hash('long enough pass', PASSWORD_BCRYPT, ['cost' => 4]))];
+    $c = \SignalDesk\Config::validate($base + ['LINKEDIN_TASK_ID' => 'trig_01TestTaskId', 'LINKEDIN_TASK_TOKEN' => 'sk-ant-oat01-TEST-not-a-real-token-000000'], tmpdir());
+    eq('trig_01TestTaskId', $c['LINKEDIN_TASK_ID']);
+    throws(fn () => \SignalDesk\Config::validate($base + ['LINKEDIN_TASK_ID' => 'task-1', 'LINKEDIN_TASK_TOKEN' => 'sk-ant-oat01-TEST-not-a-real-token-000000'], tmpdir()), \SignalDesk\ConfigError::class, 'trig_');
+    throws(fn () => \SignalDesk\Config::validate($base + ['LINKEDIN_TASK_ID' => 'trig_01TestTaskId', 'LINKEDIN_TASK_TOKEN' => 'sk-ant-api03-x'], tmpdir()), \SignalDesk\ConfigError::class, 'sk-ant-oat01-');
+    throws(fn () => \SignalDesk\Config::validate($base + ['LINKEDIN_TASK_ID' => 'trig_01TestTaskId', 'LINKEDIN_TASK_TOKEN' => ''], tmpdir()), \SignalDesk\ConfigError::class, 'or neither');
+    ok(in_array('LINKEDIN_TASK_ID', \SignalDesk\Config::KEYS, true) && in_array('LINKEDIN_TASK_TOKEN', \SignalDesk\Config::KEYS, true), 'loaded from config.php');
 });

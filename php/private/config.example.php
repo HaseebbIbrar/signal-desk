@@ -97,4 +97,11 @@ return [
     'SOURCING_FOLDER' => 'Searches',
     'SOURCING_MAX_CLAUDE_EUR' => '1',
     'SOURCING_MAX_PROSPEO_CREDITS' => '8',
+
+    // LinkedIn task (Candidate Sourcing → LinkedIn research): the Claude Code routine that researches waiting searches in Chrome.
+    // "Start search" starts it (weekdays 09:00-18:00 Brussels, one run at a time); otherwise its own hourly schedule picks searches up.
+    // Set both with the helper on your own computer:  php bin/set-linkedin-task.php  (it writes them here; nothing is printed).
+    // Never paste the token in chat, code or logs. Empty = the task is never started by Signal Desk.
+    'LINKEDIN_TASK_ID' => '',
+    'LINKEDIN_TASK_TOKEN' => '',
 ];

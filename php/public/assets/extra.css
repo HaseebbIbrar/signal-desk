@@ -598,7 +598,8 @@ button.sd-o-action:hover { background: #33224f; }
 .sd-s-note:first-child { border-top: 0; }
 .sd-s-pre { margin: 2px 0 0; white-space: pre-line; overflow-wrap: anywhere; }
 .sd-s-results td { vertical-align: top; }
-.sd-s-results { min-width: 1800px; }
+.sd-s-results { min-width: 2100px; }
+.sd-s-verify { border-top: 1px solid var(--sd-divider); padding-top: 12px; }
 .sd-s-mustrow { flex-wrap: nowrap; }
 .sd-s-grow { flex: 1 1 320px; width: auto; min-width: 160px; }
 @media (max-width: 700px) { .sd-s-mustrow { flex-wrap: wrap; } }
