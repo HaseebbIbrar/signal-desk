@@ -26,7 +26,7 @@ test('Top bar: one row with the 5 top tabs, Calls and Inbox badges, the live sta
     ok((bool) preg_match('#<header class="sd-top">.*<span class="sd-top-brand">Signal Desk</span><nav class="sd-top-nav" aria-label="Main">#s', $html), 'logo and tabs on the same line');
     preg_match_all('#<a href="([^"]+)"[^>]*class="sd-top-tab[^"]*" data-top="([a-z]+)">([^<]+)#', $html, $m);
     eq(['Business Development', 'Candidate Sourcing', 'Dashboard', 'Calls', 'Inbox'], array_map('trim', $m[3]));
-    eq(['/bd/signals', '/sourcing/candidates', '/dashboard', '/calls/tasks', '/inbox'], $m[1], 'first sub-tab the first time');
+    eq(['/bd/signals', '/sourcing/searches', '/dashboard', '/calls/tasks', '/inbox'], $m[1], 'first sub-tab the first time');
     ok(str_contains($html, 'aria-current="page" class="sd-top-tab sd-top-tab-strong sd-top-tab-on" data-top="dashboard">Dashboard'), 'Dashboard is the active tab');
     ok(str_contains($html, '>Calls <span id="sd-badge-calls" class="sd-top-badge">' . $due . '</span>'), 'Calls badge = open (due) call + manual tasks');
     ok(str_contains($html, '>Inbox <span id="sd-badge-inbox" class="sd-top-badge">3</span>'), 'Inbox badge = unread conversations');
@@ -46,8 +46,13 @@ test('Top bar: one row with the 5 top tabs, Calls and Inbox badges, the live sta
     ok(str_contains($bd, '<nav class="sd-sub" aria-label="Business Development">') && str_contains($bd, '<title>Verified · Business Development · Signal Desk</title>'));
     $calls = Views::shell('manual', ['email' => 'a@x.test', 'name' => 'A'], t_design_config($dir));
     ok(str_contains($calls, 'data-page="manual"') && str_contains($calls, 'data-sub="calls">Call tasks <span class="sd-sub-count" data-count="calls"></span>'), 'Calls sub-tabs with counts');
-    $src = Views::shell('candidates', ['email' => 'a@x.test', 'name' => 'A'], t_design_config($dir));
-    ok(str_contains($src, 'href="/sourcing/lists"') && str_contains($src, 'data-sub="candidates">Candidates'), 'Candidate Sourcing sub-tabs');
+    $src = Views::shell('newsearch', ['email' => 'a@x.test', 'name' => 'A'], t_design_config($dir));
+    preg_match_all('#<a href="([^"]+)" class="sd-sub-tab[^"]*"[^>]*data-sub="([a-z]+)">([^<]+)#', $src, $ss);
+    eq(['/sourcing/searches', '/sourcing/new', '/sourcing/research', '/sourcing/settings'], $ss[1], 'Candidate Sourcing sub-tabs');
+    eq(['Searches', 'New search', 'LinkedIn research', 'Settings'], array_map('trim', $ss[3]));
+    ok(str_contains($src, 'data-sub="newsearch">New search') && str_contains($src, 'sd-sub-tab-on" aria-current="page" data-sub="newsearch"'));
+    $one = Views::shell('search', ['email' => 'a@x.test', 'name' => 'A'], t_design_config($dir));
+    ok(str_contains($one, 'data-page="search"') && str_contains($one, 'data-sub="searches">Searches'), 'one search: under Candidate Sourcing, sub-tabs shown');
     \SignalDesk\JsonStore::write("$dir/" . \SignalDesk\CallDesk::UNREAD_FILE, ['count' => 0, 'at' => time()]);
     ok(str_contains(Views::shell('inbox', ['email' => 'a@x.test', 'name' => 'A'], t_design_config($dir)), '<span id="sd-badge-inbox" class="sd-top-badge" hidden>0</span>'), 'no unread: badge hidden');
     $off = Views::shell('signals', ['email' => 'a@x.test', 'name' => 'A'], t_design_config(tmpdir(), 'off'));

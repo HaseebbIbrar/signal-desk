@@ -81,4 +81,20 @@ return [
     // Calls tab kill switch. 'off' (default) = preview mode: every action is checked and shown, but NOTHING is sent to lemlist.
     // Switch to 'on' after testing: calls are logged, tasks completed/skipped, replies sent and labels set in lemlist.
     'LEMLIST_WRITES' => 'off',
+
+    // Candidate Sourcing (Sourcing tab). Needs ANTHROPIC_BACKEND = 'anthropic' (it reads job ads and scores profiles) and Prospeo.
+    // Nothing ever contacts a candidate.
+    // SOURCING_WRITES: 'off' (default) = "Approve → Atlas" only shows what it would do. 'on' (together with ATLAS_WRITES = 'on'):
+    //   Prospeo reveals email + mobile (about 11 credits), the person is found or created in Atlas, added to the Atlas job
+    //   (first stage) and gets a note. No edits, deletes or stage moves, ever.
+    // SOURCING_SHAREPOINT: 'on' = save each search's Excel file in SharePoint (same app credentials as the workbook; the Signal Desk
+    //   app needs the Sites.Selected "write" role on the site). 'off' = the Excel file is a download button only.
+    // SOURCING_DRIVE_ID: the document library to save in ('' = GRAPH_DRIVE_ID). SOURCING_FOLDER: the folder ('' = Searches).
+    // SOURCING_MAX_CLAUDE_EUR / SOURCING_MAX_PROSPEO_CREDITS: default limits per search (also editable on Sourcing → Settings).
+    'SOURCING_WRITES' => 'off',
+    'SOURCING_SHAREPOINT' => 'off',
+    'SOURCING_DRIVE_ID' => '',
+    'SOURCING_FOLDER' => 'Searches',
+    'SOURCING_MAX_CLAUDE_EUR' => '1',
+    'SOURCING_MAX_PROSPEO_CREDITS' => '8',
 ];

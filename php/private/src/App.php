@@ -252,6 +252,11 @@ final class App
                         'indexReady' => $this->requireAtlas()->index() !== null, 'prospeo' => Prospeo::mode($this->config) !== 'off'],
                     'prospeo/status' => $this->prospeo()->status(),
                     'atlas/map' => $this->requireAtlas()->mapView(),
+                    'sourcing' => $this->sourcing($user['email'])->list(),
+                    'sourcing/search' => $this->sourcing($user['email'])->view(self::str($_GET['id'] ?? '', 40)),
+                    'sourcing/projects' => ['projects' => $this->sourcing($user['email'])->projects(($_GET['fresh'] ?? '') === '1')],
+                    'sourcing/research' => $this->sourcing($user['email'])->researchQueue(),
+                    'sourcing/file' => $this->sourcingFile(self::str($_GET['id'] ?? '', 40), $user['email']),
                     'atlas/cv' => ['url' => $this->requireAtlas()->cvUrl(self::str($_GET['personId'] ?? '', 64))
                         ?? throw new NotFoundError('No CV for this person in Atlas.')],
                     default => throw new NotFoundError('Unknown API route'),
@@ -272,7 +277,7 @@ final class App
                 $this->json(['error' => 'Expected JSON', 'code' => 'BAD_CONTENT_TYPE'], 415);
                 return;
             }
-            $max = str_starts_with($route, 'jd/') ? self::MAX_BODY_JD : self::MAX_BODY;
+            $max = str_starts_with($route, 'jd/') || str_starts_with($route, 'sourcing/') ? self::MAX_BODY_JD : self::MAX_BODY;
             $raw = (string) file_get_contents('php://input', false, null, 0, $max + 1);
             if (strlen($raw) > $max) throw new ValidationError('Request is too large');
             $body = json_decode($raw, true);
@@ -310,6 +315,33 @@ final class App
                     @set_time_limit(200);
                     return $this->jd()->batch(self::str($body['matchId'] ?? '', 40), max(0, min(20, (int) ($body['batch'] ?? 0))), $user['email']);
                 })(),
+                'sourcing/fetch' => $this->sourcing($user['email'])->fetchJob($body['url'] ?? null),
+                'sourcing/brief' => (function () use ($body, $user) {
+                    $this->limiter()->hit($user['email'], 'brief');
+                    return $this->sourcing($user['email'])->createBrief($body['jobUrl'] ?? null, $body['jobText'] ?? null);
+                })(),
+                'sourcing/save' => $this->sourcing($user['email'])->save(self::str($body['id'] ?? '', 40), $body),
+                'sourcing/start' => $this->sourcing($user['email'])->start(self::str($body['id'] ?? '', 40)),
+                'sourcing/step' => (function () use ($body, $user) {
+                    @set_time_limit(120);
+                    return $this->sourcing($user['email'])->step(self::str($body['id'] ?? '', 40));
+                })(),
+                'sourcing/approve' => (function () use ($body, $user) {
+                    if (($body['confirm'] ?? false) === true) $this->limiter()->hit($user['email'], 'approve');
+                    @set_time_limit(120);
+                    return $this->sourcing($user['email'])->approve(self::str($body['id'] ?? '', 40), self::str($body['candidate'] ?? '', 12), ($body['confirm'] ?? false) === true);
+                })(),
+                'sourcing/reject' => $this->sourcing($user['email'])->reject(self::str($body['id'] ?? '', 40), self::str($body['candidate'] ?? '', 12)),
+                'sourcing/release' => $this->sourcing($user['email'])->release(self::str($body['id'] ?? '', 40), self::str($body['candidate'] ?? '', 12)),
+                'sourcing/research' => $this->sourcing($user['email'])->setResearch(self::str($body['id'] ?? '', 40), ($body['waiting'] ?? false) === true),
+                'sourcing/research/add' => (function () use ($body, $user) {
+                    $this->limiter()->hit($user['email'], 'research');
+                    @set_time_limit(120);
+                    return $this->sourcing($user['email'])->addResearch(self::str($body['id'] ?? '', 40), $body);
+                })(),
+                'sourcing/research/done' => $this->sourcing($user['email'])->researchDone(self::str($body['id'] ?? '', 40)),
+                'sourcing/publish' => ['file' => $this->sourcing($user['email'])->publish(self::str($body['id'] ?? '', 40))],
+                'sourcing/settings' => ['settings' => $this->sourcing($user['email'])->saveSettings($body)],
                 'approve' => $s->approve($row, $job, $user),
                 'undo-approve' => $s->undoApprove($row, $job, $user['email']),
                 // HR track: same actions on "Hr signals" -> "HR Decision Makers"
@@ -355,6 +387,31 @@ final class App
     }
 
     private ?MarketSearch $market = null;
+    private ?Sourcing $sourcingSvc = null;
+
+    /** Candidate Sourcing: Claude (brief + scoring), Prospeo search, Atlas pool (read-only), Approve → Atlas, the Excel file. */
+    private function sourcing(string $user): Sourcing
+    {
+        if ($this->sourcingSvc) return $this->sourcingSvc;
+        return $this->sourcingSvc = Sourcing::make($this->config, $user, (string) ($this->config['PRIVATE_DIR'] ?? dirname(__DIR__)), $this->atlas());
+    }
+
+    private function limiter(): SourcingLimiter
+    {
+        return new SourcingLimiter($this->config['STORAGE_DIR'] . '/sourcing-limits.json');
+    }
+
+    /** The search's Excel file as a download (built fresh; never cached on the server). */
+    private function sourcingFile(string $id, string $user): never
+    {
+        $x = $this->sourcing($user)->excel($id);
+        Audit::event('sourcing_download', ['user' => $user, 'search' => $id]);
+        header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        header("Content-Disposition: attachment; filename=\"search.xlsx\"; filename*=UTF-8''" . rawurlencode($x['name']));
+        header('Content-Length: ' . strlen($x['bytes']));
+        echo $x['bytes'];
+        exit;
+    }
 
     /** "In the market" (Prospeo). */
     private function prospeo(): MarketSearch
@@ -532,7 +589,7 @@ final class Views
     {
         $csrf = Auth::csrfToken();
         $lemlist = Lemlist::mode($config) !== 'off';
-        $wide = in_array($page, ['dashboard', 'calls', 'manual', 'inbox'], true); // the lemlist tabs use the full-width mockup layout
+        $wide = in_array($page, ['dashboard', 'calls', 'manual', 'inbox', 'searches', 'newsearch', 'research', 'sourcingsettings', 'search'], true); // the lemlist tabs use the full-width mockup layout
         $dir = (string) ($config['STORAGE_DIR'] ?? '');
         $email = (string) ($user['email'] ?? '');
         $current = Nav::PAGES[$page][0] ?? '';

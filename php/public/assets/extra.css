@@ -584,3 +584,21 @@ button.sd-o-action:hover { background: #33224f; }
   .sd-k-srow { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .sd-k-dl { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Candidate Sourcing (searches, brief, results, LinkedIn research, settings) */
+.sd-s-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.sd-s-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sd-s-input { width: 100%; border-radius: 10px; }
+.sd-s-log { margin: 0; padding-left: 18px; font-size: 13px; color: var(--sd-muted); }
+.sd-s-flags, .sd-s-rules, .sd-s-known { margin: 0; padding-left: 16px; font-size: 13px; }
+.sd-s-flags { font-size: 12px; color: var(--sd-win); }
+.sd-s-known { max-height: 240px; overflow-y: auto; color: var(--sd-muted); }
+.sd-s-err { color: var(--sd-bnc); }
+.sd-s-note { padding: 6px 0; border-top: 1px solid var(--sd-divider); }
+.sd-s-note:first-child { border-top: 0; }
+.sd-s-pre { margin: 2px 0 0; white-space: pre-line; overflow-wrap: anywhere; }
+.sd-s-results td { vertical-align: top; }
+.sd-s-results { min-width: 1800px; }
+.sd-s-mustrow { flex-wrap: nowrap; }
+.sd-s-grow { flex: 1 1 320px; width: auto; min-width: 160px; }
+@media (max-width: 700px) { .sd-s-mustrow { flex-wrap: wrap; } }

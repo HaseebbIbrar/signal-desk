@@ -139,21 +139,16 @@
   // ---------------------------------------------------------------- Atlas badges ("N matching titles in <pool> (M in pool)")
   // Counts load lazily, in batches of 10, one request at a time, and are remembered for this page.
   var atlasOn = body.getAttribute("data-atlas") === "on";
-  var jdOn = body.getAttribute("data-jd") === "on";
   function fmt(n) { return Number(n || 0).toLocaleString("en-GB"); }
   var atlasCache = {}, atlasQueue = [], atlasTimer = null, atlasBusy = false;
   function atlasKey(t, s, g) { return [t || "", s || "", g || ""].join("\u0001"); }
+  // "Find candidates" on a signal: a new Candidate Sourcing search for that job ad
   function candidatesHref(title, sub, group, jobUrl) {
-    var q = [];
-    if (title) q.push("title=" + encodeURIComponent(title));
-    if (sub) q.push("sub=" + encodeURIComponent(sub));
-    if (group) q.push("group=" + encodeURIComponent(group));
-    if (jobUrl) q.push("jobUrl=" + encodeURIComponent(jobUrl));
-    return "/sourcing/candidates" + (q.length ? "?" + q.join("&") : "") + (jobUrl ? "#jd" : "");
+    return "/sourcing/new" + (jobUrl ? "?jobUrl=" + encodeURIComponent(jobUrl) : "");
   }
   function matchLink(title, sub, group, jobUrl) {
-    if (!jdOn || !(title || sub)) return null;
-    return h("a", { class: "sd-match-link", href: candidatesHref(title, sub, group, jobUrl || ""), text: "Match candidates", title: "Match Atlas candidates to this job description" });
+    if (!jobUrl || !(title || sub)) return null;
+    return h("a", { class: "sd-match-link", href: candidatesHref(title, sub, group, jobUrl), text: "Find candidates", title: "Start a Candidate Sourcing search for this job ad" });
   }
   function poolText(r) {
     var pools = (r.pools || []).join(" + ");
@@ -610,425 +605,417 @@
     load().then(function () { if (st.view && st.view.index && st.view.index.state === "running" && !st.indexing) rebuild("continue"); });
   }
 
-  // ================================================================ Candidates page (Atlas pools + title index, JD matching)
-  function candidatesPage() {
-    var params = new URLSearchParams(window.location.search);
-    var st = { title: params.get("title") || "", sub: params.get("sub") || "", group: params.get("group") || "", jobUrl: params.get("jobUrl") || "",
-      all: params.get("all") === "1", page: 1, data: null, loading: false, error: null, busy: null };
-    clear(app);
-    if (!atlasOn) {
-      app.appendChild(notice("warn", "Atlas is not configured. Add ATLAS_API_KEY to config.php (see DEPLOY-20I.md)."));
-      return;
-    }
-    var form = h("form", { class: "space-y-3 rounded-2xl border border-line bg-card/80 p-3" });
-    var msgs = h("div", { class: "space-y-2" });
-    var results = h("div", { class: "space-y-3" });
-    var jdBox = h("section", { id: "jd", class: "space-y-3" });
-    app.appendChild(h("div", { class: "space-y-4" }, jdOn ? jdBox : null, form, msgs, results));
-
-    function syncUrl() {
-      var q = candidatesHref(st.title, st.sub, st.group) + (st.all ? (st.title || st.sub || st.group ? "&" : "?") + "all=1" : "");
-      try { window.history.replaceState(null, "", q + (window.location.hash || "")); } catch (e) { /* ignore */ }
-    }
-    function load() {
-      if (!st.title.trim() && !st.sub) { st.data = null; render(); return; }
-      st.loading = true; st.error = null; syncUrl(); render();
-      var q = "?title=" + encodeURIComponent(st.title) + "&sub=" + encodeURIComponent(st.sub) + "&group=" + encodeURIComponent(st.group) + "&page=" + st.page + (st.all ? "&all=1" : "");
-      api("/api/atlas/search" + q, { onBusy: function (n) { st.busy = busyText(n); renderMsgs(); } })
-        .then(function (d) { st.data = d; st.page = d.page || 1; }, function (e) { st.error = e.message; })
-        .then(function () { st.loading = false; st.busy = null; render(); });
-    }
-
-    function renderForm() {
-      clear(form);
-      var input = h("input", { class: fieldClass, type: "search", name: "title", placeholder: "Job title, e.g. Security Architect", value: st.title, "aria-label": "Job title" });
-      form.onsubmit = function (e) { e.preventDefault(); st.title = input.value; st.page = 1; load(); };
-      form.appendChild(h("div", null, h("h1", { class: "text-lg font-semibold", text: "Candidates in Atlas" }),
-        h("p", { class: "text-sm text-white/70", text: "Finds the matching Atlas pool and the people in it whose current title matches. Read-only." })));
-      form.appendChild(h("div", { class: "flex gap-2" }, input, h("button", { type: "submit", class: "rounded-xl bg-pink px-4 py-2 text-sm font-semibold text-white hover:brightness-110", text: "Search" })));
-      if (st.sub || st.group) {
-        form.appendChild(h("div", { class: "flex flex-wrap items-center gap-1.5 text-sm" },
-          h("span", { class: "text-xs text-white/50", text: "From the signal:" }),
-          st.sub ? chip(st.sub, "pink") : null, st.group ? chip(st.group) : null,
-          h("button", { type: "button", class: "sd-btn-secondary", text: "Title only", onclick: function () { st.sub = ""; st.group = ""; st.page = 1; renderForm(); load(); } })));
-      }
-    }
-    function renderMsgs() {
-      clear(msgs);
-      if (st.busy) msgs.appendChild(notice("busy", st.busy));
-      if (st.error) msgs.appendChild(notice("error", st.error));
-      if (st.loading) msgs.appendChild(h("p", { class: "flex items-center gap-2 text-sm text-white/70" }, h("span", { class: "sd-spinner" }), " Reading Atlas…"));
-    }
-    function cvButton(m) {
-      var btn = h("button", { type: "button", class: "sd-btn-secondary", text: "CV" });
-      btn.addEventListener("click", function () {
-        var w = window.open("", "_blank");
-        if (w) w.opener = null;
-        btn.disabled = true; btn.textContent = "CV…";
-        api("/api/atlas/cv?personId=" + encodeURIComponent(m.id))
-          .then(function (r) {
-            var u = safeHref(r.url);
-            if (u && w) w.location.href = u; else if (u) window.location.href = u;
-            btn.textContent = "CV";
-          }, function (e) { if (w) w.close(); btn.textContent = e.message.indexOf("No CV") === 0 ? "No CV" : "CV failed"; })
-          .then(function () { btn.disabled = false; });
-      });
-      return btn;
-    }
-    function member(m) {
-      var href = safeHref(m.profileUrl);
-      return h("li", { class: "rounded-2xl border border-line bg-card p-3" },
-        h("div", { class: "min-w-0" },
-          h("h3", { class: "font-semibold leading-snug", text: m.name }),
-          h("p", { class: "text-sm text-white/85", text: [m.role, m.company].filter(Boolean).join(" · ") || "—" })),
-        (m.skills && m.skills.length) ? h("div", { class: "mt-1.5 flex flex-wrap gap-1" }, m.skills.slice(0, 8).map(function (s) { return chip(s); })) : null,
-        h("div", { class: "mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm" },
-          m.location ? h("span", { class: "text-white/70", text: m.location }) : null,
-          m.updatedAt ? h("span", { class: "text-xs text-white/50", text: "Last updated " + m.updatedAt }) : null,
-          href ? h("a", { href: href, target: "_blank", rel: "noopener noreferrer", class: "font-medium text-pink-soft hover:underline", text: "Open in Atlas ↗" }) : null,
-          cvButton(m)));
-    }
-    function renderResults() {
-      clear(results);
-      var d = st.data;
-      if (!d) { results.appendChild(h("p", { class: "text-sm text-white/60", text: "Type a job title to see matching candidates." })); return; }
-      if (!d.families.length) {
-        results.appendChild(notice("warn", "No matching pool for \"" + (d.normalisedTitle || st.title) + "\". Add a keyword to a pool on the Lists page."));
-        return;
-      }
-      var pools = d.families.join(" + ");
-      var head = h("section", { class: "space-y-2 rounded-2xl border border-line bg-card/80 p-3" });
-      if (d.n === null) {
-        head.appendChild(h("p", { class: "text-base" }, h("strong", { class: "text-white", text: fmt(d.m) }), " people in " + pools));
-        head.appendChild(notice("warn", d.index === "building" ? "Title index building… Showing everyone in the pool for now." : "The title index is not built yet (Lists → Rebuild index). Showing everyone in the pool."));
-      } else {
-        head.appendChild(h("p", { class: "text-base" }, h("strong", { class: "text-pink-soft", text: fmt(d.n) }), " matching title" + (d.n === 1 ? "" : "s") + " in " + pools + " (",
-          h("strong", { class: "text-white", text: fmt(d.m) }), " in pool)"));
-        head.appendChild(h("div", { class: "flex flex-wrap items-center gap-2 text-sm" },
-          h("span", { class: "text-xs text-white/50", text: "Title words: " + (d.terms || []).join(", ") + " · matched by " + d.reason }),
-          h("button", { type: "button", class: "sd-btn-secondary", text: st.all ? "Only matching titles" : "Show whole pool", onclick: function () { st.all = !st.all; st.page = 1; load(); } })));
-      }
-      results.appendChild(head);
-      if (!d.members.length) { results.appendChild(h("p", { class: "text-sm text-white/60", text: "Nobody in the pool has a matching current title. Try “Show whole pool” or JD matching." })); return; }
-      results.appendChild(h("ul", { class: "space-y-3" }, d.members.map(member)));
-      if (d.totalPages > 1) {
-        results.appendChild(h("div", { class: "flex items-center justify-between gap-2 text-sm" },
-          h("button", { type: "button", class: "sd-btn-secondary", disabled: d.page <= 1 || st.loading, onclick: function () { st.page = d.page - 1; load(); }, text: "← Previous" }),
-          h("span", { class: "text-white/60", text: "Page " + d.page + " of " + d.totalPages }),
-          h("button", { type: "button", class: "sd-btn-secondary", disabled: d.page >= d.totalPages || st.loading, onclick: function () { st.page = d.page + 1; load(); }, text: "Next →" })));
-      }
-    }
-    function render() { renderForm(); renderMsgs(); renderResults(); }
-    render();
-    load();
-    if (jdOn) jdMatching(jdBox, st, cvButton);
+  // ================================================================ Candidate Sourcing (Searches · New search · LinkedIn research · Settings · one search)
+  // Job ad -> Claude brief (JP edits) -> background search (Prospeo + Atlas pool, rules, Claude scoring) -> shortlist ->
+  // "Approve → Atlas" (behind SOURCING_WRITES + ATLAS_WRITES). Nothing here ever contacts a candidate. No inline styles (CSP).
+  function sField(label, input, hint) {
+    var id = input.id || ("sf-" + Math.random().toString(36).slice(2, 9));
+    input.id = id;
+    return h("div", { class: "sd-s-field" }, h("label", { for: id, class: "sd-o-label", text: label }), input, hint ? h("span", { class: "sd-o-small sd-muted", text: hint }) : null);
+  }
+  function sInput(name, value, attrs) {
+    var a = { class: "sd-input sd-s-input", type: "text", name: name, value: value === null || value === undefined ? "" : String(value) };
+    Object.keys(attrs || {}).forEach(function (k) { a[k] = attrs[k]; });
+    return h("input", a);
+  }
+  function sArea(name, value, rows) {
+    var t = h("textarea", { class: "sd-k-textarea", name: name, rows: String(rows || 3) });
+    t.value = value || "";
+    return t;
+  }
+  function sLines(v) { return String(v || "").split(/\n/).map(function (x) { return x.trim(); }).filter(Boolean); }
+  function sBanner(kind, text) { return h("p", { class: "sd-k-banner" + (kind ? " sd-k-banner-" + kind : ""), role: kind === "error" ? "alert" : "status", text: text }); }
+  function sDate(iso) { return iso ? String(iso).replace("T", " ").slice(0, 16) : ""; }
+  function sHead(title, sub, right) {
+    return h("div", { class: "sd-o-titlebar" }, h("div", { class: "sd-o-stack-xs" }, h("h1", { class: "sd-o-h1", text: title }), sub ? h("p", { class: "sd-o-text sd-muted", text: sub }) : null), right || null);
+  }
+  function sSwitches(sw) {
+    var off = [];
+    if (!sw.ai) off.push("Claude API is off (ANTHROPIC_BACKEND = anthropic in config.php): new searches cannot start.");
+    if (!sw.prospeo) off.push("Prospeo is off: only the Atlas pool is searched.");
+    if (!sw.writes) off.push("Approve → Atlas is in preview mode (SOURCING_WRITES " + (sw.sourcingWrites ? "on" : "off") + ", ATLAS_WRITES " + (sw.atlasWrites ? "on" : "off") + "): nothing is revealed or written.");
+    if (!sw.sharepoint) off.push("SharePoint saving is off (SOURCING_SHAREPOINT): the Excel file is a download.");
+    return off.length ? sBanner("warn", off.join("\n")) : null;
   }
 
-  // ---------------------------------------------------------------- JD matching: JD -> requirements -> ranked candidates
-  // Rule-based by default (no paid AI). "Deep match in Claude" copies a prompt with person IDs only.
-  function jdMatching(box, page, cvButton) {
-    var aiOn = body.getAttribute("data-ai") === "on";
-    var prospeoOn = body.getAttribute("data-prospeo") === "on";
-    var jd = { text: "", fetchNote: null, fetching: false, parsing: false, req: null, error: null, status: null,
-      run: null, results: [], pageNo: 1, totalPages: 0, progress: null, stopped: false, copied: null };
-    var top = h("div", { class: "space-y-3 rounded-2xl border border-pink/50 bg-card/80 p-3" });
-    var out = h("div", { class: "space-y-3" });
-    var market = h("div", { class: "space-y-3" });
-    box.appendChild(top);
-    box.appendChild(out);
-    box.appendChild(market);
+  // ---- Searches (dashboard)
+  function sourcingSearchesPage() {
+    clear(app);
+    var root = h("div", { class: "sd-o sd-o-stack" });
+    app.appendChild(root);
+    root.appendChild(h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Loading searches…"));
+    api("/api/sourcing").then(function (d) {
+      clear(root);
+      root.appendChild(sHead("Candidate searches", "Every search: shortlisted, excluded and approved people, and its Excel file.",
+        h("a", { class: "sd-btn-link sd-btn-on", href: "/sourcing/new", text: "New search" })));
+      var sw = sSwitches(d);
+      if (sw) root.appendChild(sw);
+      if (!d.searches.length) { root.appendChild(h("p", { class: "sd-o-text sd-muted", text: "No searches yet. Start one with New search." })); return; }
+      var rows = d.searches.map(function (s) {
+        var c = s.counts || {};
+        var status = s.status === "running" ? "Searching… (" + s.phase + ")" : s.status === "draft" ? "Draft brief" : s.status === "failed" ? "Stopped" : "Done";
+        return h("tr", null,
+          h("td", { class: "sd-left", text: sDate(s.createdAt) }),
+          h("td", { class: "sd-left" }, h("a", { href: "/sourcing/search?id=" + encodeURIComponent(s.id), text: s.title || "(untitled)" })),
+          h("td", { class: "sd-left", text: s.company || "" }),
+          h("td", { class: "sd-left", text: s.project ? s.project.name + (s.project.company ? " · " + s.project.company : "") : "—" }),
+          h("td", { class: "sd-left", text: status + (s.research ? " · LinkedIn research waiting" : "") }),
+          h("td", { text: fmt(c.shortlist) }), h("td", { text: fmt((c.excluded || 0) + (c.held || 0) + (c.rejected || 0)) }), h("td", { text: fmt(c.approved) }),
+          h("td", { class: "sd-left" }, s.file && s.file.url ? h("a", { href: safeHref(s.file.url), target: "_blank", rel: "noopener", text: "Excel (SharePoint)" })
+            : s.status === "done" ? h("a", { href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }) : null));
+      });
+      root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table sd-o-table-wide" },
+        h("thead", null, h("tr", null, ["Date", "Job", "Company", "Atlas job", "Status", "Shortlisted", "Excluded / held", "Approved", "File"].map(function (t, i) {
+          return h("th", { class: i < 5 || i === 8 ? "sd-left" : null, text: t });
+        }))), h("tbody", null, rows))));
+    }, function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
+  }
 
-    function loadStatus() {
-      api("/api/jd/status").then(function (s) { jd.status = s; renderTop(); }, function () { /* shown on use */ });
+  // ---- New search: job URL (or pasted text) -> brief
+  function sourcingNewPage() {
+    var params = new URLSearchParams(window.location.search);
+    clear(app);
+    var root = h("div", { class: "sd-o sd-o-stack" });
+    app.appendChild(root);
+    var url = sInput("jobUrl", params.get("jobUrl") || "", { type: "url", placeholder: "https://…", autocomplete: "off" });
+    var text = sArea("jobText", "", 12);
+    var pasteBox = sField("Job text (paste the whole advert)", text, "Used when the page cannot be read (LinkedIn, Indeed, login walls).");
+    pasteBox.classList.add("sd-hidden");
+    var msg = h("div", { class: "sd-o-stack-s" });
+    var go = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Read the ad" });
+    root.appendChild(sHead("New search", "Paste the job ad link. Claude reads it and proposes a brief you can edit before anything is searched."));
+    root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" }, sField("Job URL", url), pasteBox, h("div", { class: "sd-o-wrap" }, go), msg));
+    function say(kind, t) { clear(msg); if (t) msg.appendChild(sBanner(kind, t)); }
+    function brief(jobText) {
+      say("", "");
+      msg.appendChild(h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Claude is reading the ad…"));
+      return api("/api/sourcing/brief", { method: "POST", body: { jobUrl: url.value.trim(), jobText: jobText } }).then(function (v) {
+        window.location.href = "/sourcing/search?id=" + encodeURIComponent(v.search.id);
+      }, function (e) { say("error", e.message); go.disabled = false; });
     }
-    function fetchJob() {
-      jd.fetching = true; renderTop();
-      api("/api/jd/fetch", { method: "POST", body: { url: page.jobUrl } })
-        .then(function (r) {
-          if (r.ok) { jd.text = r.text; jd.fetchNote = { kind: "ok", text: "Read from " + r.host + ". Check the text, then click “Extract requirements”." }; }
-          else jd.fetchNote = { kind: "warn", text: r.reason + " Paste the job description below." };
-        }, function (e) { jd.fetchNote = { kind: "warn", text: e.message + " Paste the job description below." }; })
-        .then(function () { jd.fetching = false; renderTop(); });
-    }
-    function parse() {
-      jd.parsing = true; jd.error = null; renderTop();
-      api("/api/jd/parse", { method: "POST", body: { text: jd.text } })
-        .then(function (r) { jd.req = r.requirements; jd.lang = r.jdLanguage; }, function (e) { jd.error = e.message; })
-        .then(function () { jd.parsing = false; renderTop(); renderMarket(); loadStatus(); });
-    }
-    function startMatch() {
-      jd.error = null; jd.results = []; jd.stopped = false; jd.copied = null; jd.progress = { text: "Ranking the pool from the title index…" };
-      renderTop(); renderOut();
-      api("/api/jd/match", { method: "POST", body: { requirements: jd.req, title: page.title, sub: page.sub, group: page.group, jdText: jd.text } })
-        .then(function (r) {
-          jd.run = r;
-          if (r.engine === "ai") {
-            if (!r.shortlisted) { jd.progress = null; jd.error = "Nobody in " + (r.pools.join(" + ") || "the index") + " matches these requirements well enough to score."; renderOut(); return; }
-            return nextBatch(r, 0);
-          }
-          jd.progress = null; jd.results = r.results; jd.pageNo = r.page; jd.totalPages = r.totalPages;
-          if (!r.ranked) jd.error = "Nobody in " + (r.pools.join(" + ") || "the index") + " matches these requirements.";
-          renderOut();
-        }, function (e) { jd.progress = null; jd.error = e.message; renderOut(); })
-        .then(function () { loadStatus(); });
-    }
-    function goPage(n) {
-      jd.progress = { text: "Reading page " + n + "…" }; renderOut();
-      api("/api/jd/page", { method: "POST", body: { matchId: jd.run.matchId, page: n } })
-        .then(function (r) { jd.results = r.results; jd.pageNo = r.page; jd.totalPages = r.totalPages; }, function (e) { jd.error = e.message; })
-        .then(function () { jd.progress = null; renderOut(); });
-    }
-    function nextBatch(r, i) {
-      if (i >= r.batches || jd.stopped) { jd.progress = null; renderOut(); return; }
-      jd.progress = { text: "AI is scoring candidates " + (i * r.batchSize + 1) + "–" + Math.min(r.shortlisted, (i + 1) * r.batchSize) + " of " + r.shortlisted + "…" };
-      renderOut();
-      return api("/api/jd/batch", { method: "POST", body: { matchId: r.matchId, batch: i } })
-        .then(function (b) {
-          jd.results = jd.results.concat(b.results).sort(function (a, c) { return c.score - a.score; });
-          return nextBatch(r, i + 1);
-        }, function (e) { jd.progress = null; jd.error = e.message; renderOut(); });
-    }
-    function copyDeepPrompt() {
-      var text = jd.run.deepPrompt;
-      var done = function () { jd.copied = { ok: true }; renderOut(); };
-      var fallback = function () { jd.copied = { ok: false }; renderOut(); };
-      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
-    }
+    go.addEventListener("click", function () {
+      go.disabled = true;
+      if (text.value.trim().length >= 200) { brief(text.value); return; }
+      if (!url.value.trim()) { say("error", "Paste the job URL, or the job text."); go.disabled = false; return; }
+      say("", "");
+      msg.appendChild(h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Reading the job page…"));
+      api("/api/sourcing/fetch", { method: "POST", body: { url: url.value.trim() } }).then(function (r) {
+        if (r.ok) { text.value = r.text; return brief(r.text); }
+        pasteBox.classList.remove("sd-hidden");
+        say("warn", (r.reason || "The page could not be read.") + " Paste the job text below, then press Read the ad again.");
+        text.focus(); go.disabled = false;
+      }, function (e) { pasteBox.classList.remove("sd-hidden"); say("error", e.message + " Paste the job text instead."); go.disabled = false; });
+    });
+  }
 
-    function field(label, value, onInput, opts) {
-      opts = opts || {};
-      var el = opts.lines ? h("textarea", { class: fieldClass, rows: String(opts.rows || 3) }) : h("input", { class: fieldClass, type: opts.type || "text" });
-      el.value = value === null || value === undefined ? "" : value;
-      el.addEventListener("input", function () { onInput(el.value); });
-      return h("label", { class: "block text-sm" + (opts.wide ? " sm:col-span-2" : "") }, h("span", { class: "mb-1 block text-xs uppercase tracking-wide text-white/50", text: label }), el);
+  // ---- One search: brief editor (draft), live progress (running), results (done)
+  function sourcingSearchPage() {
+    var id = new URLSearchParams(window.location.search).get("id") || "";
+    var st = { v: null, tab: "shortlist", busy: {}, msg: null, projects: null, polling: false };
+    clear(app);
+    var root = h("div", { class: "sd-o sd-o-stack" });
+    app.appendChild(root);
+    function load() {
+      return api("/api/sourcing/search?id=" + encodeURIComponent(id)).then(function (v) { st.v = v; render(); if (v.search.status === "running") poll(); },
+        function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
     }
-    function lines(v) { return String(v || "").split(/\n|,/).map(function (s) { return s.trim(); }).filter(Boolean); }
-
-    function renderTop() {
-      clear(top);
-      var s = jd.status;
-      top.appendChild(h("div", { class: "flex flex-wrap items-start justify-between gap-2" },
-        h("div", null, h("h2", { class: "text-lg font-semibold", text: "Match a job description" }),
-          h("p", { class: "text-sm text-white/70", text: aiOn
-            ? "Reads the JD, ranks the matching pool and lets the AI score the top 40 on their Atlas profile and CV."
-            : "Reads the JD with Signal Desk's dictionary (no paid AI) and ranks everyone in the matching pool on title, skills, seniority and location." })),
-        s && aiOn ? h("span", { class: "text-xs text-white/50", text: s.remainingToday + " of " + s.dailyLimit + " AI matches left today · AI spend €" + s.spentEur.toFixed(2) + " of €" + s.limitEur.toFixed(0) + " this month" }) : null));
-      if (s && !s.indexReady) top.appendChild(notice("warn", "The Atlas title index is not built yet, so matching can't start. Lists → Rebuild index (or wait for tonight's cron run)."));
-      if (jd.fetching) top.appendChild(h("p", { class: "flex items-center gap-2 text-sm text-white/70" }, h("span", { class: "sd-spinner" }), " Reading the job page…"));
-      if (jd.fetchNote) top.appendChild(notice(jd.fetchNote.kind, jd.fetchNote.text));
-      var ta = h("textarea", { class: fieldClass, rows: "8", placeholder: "Paste the job description here (English, Dutch or French)", "aria-label": "Job description" });
-      ta.value = jd.text;
-      ta.addEventListener("input", function () { jd.text = ta.value; });
-      top.appendChild(ta);
-      top.appendChild(h("div", { class: "flex flex-wrap items-center gap-2" },
-        h("button", { type: "button", class: "rounded-xl bg-pink px-4 py-2 text-sm font-semibold text-white hover:brightness-110 disabled:opacity-50", disabled: jd.parsing || jd.fetching,
-          onclick: parse, text: jd.parsing ? "Extracting…" : (jd.req ? "Extract again" : "Extract requirements") }),
-        page.jobUrl && !jd.fetching ? h("button", { type: "button", class: "sd-btn-secondary", onclick: fetchJob, text: "Read the job page again" }) : null));
-      if (jd.error && !jd.run) top.appendChild(notice("error", jd.error));
-      if (!jd.req) return;
-      var r = jd.req;
-      top.appendChild(h("div", { class: "rounded-xl border border-line/60 bg-black/20 p-3" },
-        h("p", { class: "mb-2 text-sm font-medium text-white", text: "Requirements (check and edit them, then find candidates)" + (jd.lang ? " · JD language: " + jd.lang.toUpperCase() : "") }),
-        h("div", { class: "grid gap-2 sm:grid-cols-2" },
-          field("Role", r.role, function (v) { r.role = v; }),
-          field("Seniority (junior, medior, senior, lead, head, c-level)", r.seniority, function (v) { r.seniority = v.trim().toLowerCase(); }),
-          field("Must have (one per line)", r.mustHave.join("\n"), function (v) { r.mustHave = lines(v); }, { lines: true, rows: 5 }),
-          field("Nice to have (one per line)", r.niceToHave.join("\n"), function (v) { r.niceToHave = lines(v); }, { lines: true, rows: 5 }),
-          field("Min. years of experience", r.minYears, function (v) { r.minYears = v === "" ? null : parseInt(v, 10) || null; }, { type: "number" }),
-          field("Languages", r.languages.join(", "), function (v) { r.languages = lines(v); }),
-          field("Location", r.location, function (v) { r.location = v; }),
-          field("Clearance", r.clearance, function (v) { r.clearance = v; }),
-          field("Contract type", r.contractType, function (v) { r.contractType = v; })),
-        h("div", { class: "mt-3 flex flex-wrap items-center gap-2" },
-          h("button", { type: "button", class: "rounded-xl bg-pink px-4 py-2 text-sm font-semibold text-white hover:brightness-110 disabled:opacity-50", disabled: !!jd.progress,
-            onclick: startMatch, text: jd.run ? "Find candidates again" : "Find candidates" }),
-          h("span", { class: "text-xs text-white/50", text: aiOn ? "Uses 1 of your daily AI matches." : "Score: title 35 · must-haves 35 · nice-to-haves 10 · seniority 10 · location 10." }))));
+    function poll() { // the search runs one step per request while this page is open (and on the server's cron)
+      if (st.polling) return;
+      st.polling = true;
+      (function next() {
+        api("/api/sourcing/step", { method: "POST", body: { id: id } }).then(function (v) {
+          st.v = v; render();
+          if (v.search.status === "running") setTimeout(next, v.busy ? 3000 : 300); else st.polling = false;
+        }, function (e) { st.msg = ["error", e.message]; st.polling = false; render(); });
+      })();
     }
-
-    function scoreBubble(score, title) {
-      var tone = score >= 70 ? "sd-score-high" : score >= 45 ? "sd-score-mid" : "sd-score-low";
-      return h("div", { class: "sd-score " + tone, title: title, text: String(score) });
+    function act(path, body, okMsg) {
+      return api(path, { method: "POST", body: Object.assign({ id: id }, body) }).then(function (v) {
+        st.v = v; st.msg = v.message ? [/^Not finished/.test(v.message) ? "error" : "ok", v.message] : okMsg ? ["ok", okMsg] : null; render(); return v;
+      }, function (e) { st.msg = [e.code === "WRITES_OFF" ? "warn" : "error", e.message]; render(); throw e; });
     }
-    function ruleCard(c) {
-      var href = safeHref(c.profileUrl);
-      var p = c.parts || {};
-      var why = h("details", { class: "group mt-2" },
-        h("summary", { class: "text-sm text-white/60 hover:text-white" },
-          h("span", { class: "group-open:hidden", text: "▸ Why this score" }), h("span", { class: "hidden group-open:inline", text: "▾ Why this score" })),
-        h("div", { class: "mt-2 space-y-2 text-sm" },
-          h("p", { class: "text-xs text-white/60", text: "Title " + p.title + "/35 · must-haves " + p.must + "/35 · nice-to-haves " + p.nice + "/10 · seniority " + p.seniority + "/10 · location " + p.location + "/10" }),
-          c.matched.length ? h("ul", { class: "space-y-1" }, c.matched.map(function (m) { return h("li", { class: "text-ok", text: "✓ " + m }); })) : null,
-          c.missing.length ? h("ul", { class: "space-y-1" }, c.missing.map(function (m) { return h("li", { class: "text-warn", text: "✗ " + m }); })) : null,
-          h("p", { class: "text-xs text-white/50", text: "Based on the Atlas title index (current and past titles, skills, city). Open the profile to check." })));
-      return h("li", { class: "rounded-2xl border border-line bg-card p-3" },
-        h("div", { class: "flex items-start gap-3" },
-          scoreBubble(c.score, "Rule-based fit (0–100)"),
-          h("div", { class: "min-w-0 flex-1" },
-            h("h3", { class: "font-semibold leading-snug", text: c.rank + ". " + c.name }),
-            h("p", { class: "text-sm text-white/85", text: [c.role, c.company].filter(Boolean).join(" · ") || "—" }),
-            c.location ? h("p", { class: "text-xs text-white/60", text: c.location }) : null,
-            c.matched.length ? h("p", { class: "mt-1 text-sm text-ok", text: "✓ " + c.matched.slice(0, 5).join(" · ") }) : null,
-            c.missing.length ? h("p", { class: "text-sm text-warn", text: "✗ " + c.missing.slice(0, 4).join(" · ") }) : null,
-            why,
-            h("div", { class: "mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm" },
-              href ? h("a", { href: href, target: "_blank", rel: "noopener noreferrer", class: "font-medium text-pink-soft hover:underline", text: "Open in Atlas ↗" }) : null,
-              c.hasCv ? cvButton(c) : h("span", { class: "text-xs text-white/40", text: "no CV in Atlas" })))));
-    }
-    function aiCard(c, rank) {
-      var href = safeHref(c.profileUrl);
-      var why = h("details", { class: "group mt-2" },
-        h("summary", { class: "text-sm text-white/60 hover:text-white" },
-          h("span", { class: "group-open:hidden", text: "▸ Why this score" }), h("span", { class: "hidden group-open:inline", text: "▾ Why this score" })),
-        h("div", { class: "mt-2 space-y-2 text-sm" },
-          c.met.length ? h("ul", { class: "space-y-1" }, c.met.map(function (m) { return h("li", null, h("span", { class: "text-ok", text: "✓ " + m.requirement }), h("span", { class: "text-white/70", text: " — " + m.evidence })); })) : null,
-          c.gaps.length ? h("ul", { class: "space-y-1" }, c.gaps.map(function (g) { return h("li", { class: "text-warn", text: "✗ " + g }); })) : null,
-          c.risks.length ? h("ul", { class: "space-y-1" }, c.risks.map(function (g) { return h("li", { class: "text-bad", text: "⚠ " + g }); })) : null));
-      return h("li", { class: "rounded-2xl border border-line bg-card p-3" },
-        h("div", { class: "flex items-start gap-3" },
-          scoreBubble(c.score, "AI fit score (0–100)"),
-          h("div", { class: "min-w-0 flex-1" },
-            h("h3", { class: "font-semibold leading-snug", text: (rank + 1) + ". " + c.name }),
-            h("p", { class: "text-sm text-white/85", text: [c.role, c.company].filter(Boolean).join(" · ") || "—" }),
-            why,
-            h("div", { class: "mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm" },
-              href ? h("a", { href: href, target: "_blank", rel: "noopener noreferrer", class: "font-medium text-pink-soft hover:underline", text: "Open in Atlas ↗" }) : null,
-              cvButton(c)))));
-    }
-    function renderOut() {
-      clear(out);
-      if (!jd.run && !jd.progress) { if (jd.error && jd.req) out.appendChild(notice("error", jd.error)); return; }
-      var r = jd.run;
-      if (r) {
-        out.appendChild(h("div", { class: "flex flex-wrap items-center justify-between gap-2" },
-          h("p", { class: "text-sm text-white/70", text: "Pool: " + (r.pools.join(" + ") || "all pools") + " · " + fmt(r.poolSize) + " people · " + (r.engine === "ai" ? "AI scores the top " + r.shortlisted : "top " + r.ranked + " shown") }),
-          h("button", { type: "button", class: "sd-btn-secondary", onclick: copyDeepPrompt, title: "Copies a prompt for Claude with the JD, the requirements, the pool and the top 20 Atlas person IDs (no names)", text: "Deep match in Claude" })));
-        if (jd.copied && jd.copied.ok) out.appendChild(notice("ok", "Prompt copied. Paste it into Claude (with the Atlas connector switched on). It contains Atlas person IDs only, no names.", function () { jd.copied = null; renderOut(); }));
-        if (jd.copied && !jd.copied.ok) {
-          var ta = h("textarea", { class: fieldClass, rows: "8", readonly: true, "aria-label": "Prompt for Claude" });
-          ta.value = r.deepPrompt;
-          out.appendChild(notice("warn", "Copy didn't work in this browser: select the text below and copy it."));
-          out.appendChild(ta);
-          setTimeout(function () { ta.focus(); ta.select(); }, 0);
-        }
-      }
-      out.appendChild(notice("warn", r && r.engine === "ai" ? "AI suggestion: check before contacting." : "Rule-based suggestion from titles and skills in Atlas: check the profile before contacting."));
-      if (jd.progress) out.appendChild(h("div", { class: "flex flex-wrap items-center gap-2" },
-        h("p", { class: "flex items-center gap-2 text-sm text-white/70" }, h("span", { class: "sd-spinner" }), " " + jd.progress.text),
-        r && r.engine === "ai" ? h("button", { type: "button", class: "sd-btn-secondary", text: "Stop", onclick: function () { jd.stopped = true; } }) : null));
-      if (jd.error) out.appendChild(notice("error", jd.error));
-      if (!jd.results.length) return;
-      out.appendChild(h("ul", { class: "space-y-3" }, r && r.engine === "ai" ? jd.results.map(aiCard) : jd.results.map(ruleCard)));
-      if (r && r.engine !== "ai" && jd.totalPages > 1) {
-        out.appendChild(h("div", { class: "flex items-center justify-between gap-2 text-sm" },
-          h("button", { type: "button", class: "sd-btn-secondary", disabled: jd.pageNo <= 1 || !!jd.progress, onclick: function () { goPage(jd.pageNo - 1); }, text: "← Previous" }),
-          h("span", { class: "text-white/60", text: "Page " + jd.pageNo + " of " + jd.totalPages }),
-          h("button", { type: "button", class: "sd-btn-secondary", disabled: jd.pageNo >= jd.totalPages || !!jd.progress, onclick: function () { goPage(jd.pageNo + 1); }, text: "Next →" })));
-      }
-    }
-
-    // ---------------------------------------------------------------- In the market (Prospeo)
-    var mk = { status: null, filters: null, preparing: false, searching: false, data: null, page: 1, error: null, reveal: {} };
-    var SENIORITIES = ["Founder/Owner", "C-Suite", "Partner", "Vice President", "Head", "Director", "Manager", "Senior", "Entry", "Intern"];
-    function mkStatus() { api("/api/prospeo/status").then(function (s) { mk.status = s; renderMarket(); }, function (e) { mk.error = e.message; renderMarket(); }); }
-    function prepare() {
-      mk.preparing = true; mk.error = null; renderMarket();
-      api("/api/prospeo/filters", { method: "POST", body: { requirements: jd.req } })
-        .then(function (f) { mk.filters = f; }, function (e) { mk.error = e.message; })
-        .then(function () { mk.preparing = false; renderMarket(); });
-    }
-    function search(n) {
-      mk.searching = true; mk.error = null; renderMarket();
-      api("/api/prospeo/search", { method: "POST", body: { filters: mk.filters, page: n, requirements: jd.req } })
-        .then(function (d) { mk.data = d; mk.page = d.page; if (mk.status) mk.status.usedToday = d.credits.usedToday; }, function (e) { mk.error = e.message; })
-        .then(function () { mk.searching = false; renderMarket(); });
-    }
-    function reveal(c, what) {
-      var st = mk.reveal[c.personId] = mk.reveal[c.personId] || {};
-      st.busy = what; st.error = null; st.confirm = null; renderMarket();
-      api("/api/prospeo/reveal", { method: "POST", body: { personId: c.personId, what: what, confirm: true } })
-        .then(function (r) {
-          if (what === "email") st.email = r.email || "no verified email found (no credit used)";
-          else st.mobile = r.mobile || "no mobile found (no credit used)";
-          if (mk.status) mk.status.usedToday = r.usedToday;
-        }, function (e) { st.error = e.message; })
-        .then(function () { st.busy = null; renderMarket(); });
-    }
-    function marketCard(c) {
-      var st = mk.reveal[c.personId] || {};
-      var li = safeHref(c.linkedinUrl);
-      var actions = h("div", { class: "mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm" },
-        li ? h("a", { href: li, target: "_blank", rel: "noopener noreferrer", class: "font-medium text-pink-soft hover:underline", text: "LinkedIn ↗" }) : null,
-        c.inAtlas ? h("a", { href: safeHref(c.inAtlas.profileUrl), target: "_blank", rel: "noopener noreferrer", class: "sd-review-badge", text: "Already in Atlas ↗" }) : null,
-        !st.email ? h("button", { type: "button", class: "sd-btn-secondary", disabled: !!st.busy, onclick: function () { st.confirm = "email"; mk.reveal[c.personId] = st; renderMarket(); }, text: st.busy === "email" ? "Revealing…" : "Reveal contact" }) : null,
-        st.email && !st.mobile ? h("button", { type: "button", class: "sd-btn-secondary", disabled: !!st.busy, onclick: function () { st.confirm = "mobile"; mk.reveal[c.personId] = st; renderMarket(); }, text: st.busy === "mobile" ? "Revealing…" : "Reveal mobile" }) : null);
-      var confirmBox = st.confirm ? h("div", { class: "mt-2 rounded-xl border border-warn/50 bg-warn/10 p-2 text-sm text-warn", role: "alertdialog" },
-        h("p", { text: (st.confirm === "email" ? "Reveal the email address? This costs 1 Prospeo credit (none if nothing is found)." : "Reveal the mobile number? This costs 10 Prospeo credits (none if nothing is found).")
-          + (mk.status ? " Today: " + mk.status.usedToday + " of " + mk.status.cap + " credits used." : "") }),
-        h("div", { class: "mt-2 flex gap-2" },
-          h("button", { type: "button", class: "rounded-xl bg-pink px-3 py-1.5 text-sm font-semibold text-white hover:brightness-110", onclick: function () { reveal(c, st.confirm); }, text: st.confirm === "email" ? "Reveal email (1 credit)" : "Reveal mobile (10 credits)" }),
-          h("button", { type: "button", class: "sd-btn-secondary", onclick: function () { st.confirm = null; renderMarket(); }, text: "Cancel" }))) : null;
-      return h("li", { class: "rounded-2xl border border-line bg-card p-3" },
-        h("div", { class: "flex items-start gap-3" },
-          scoreBubble(c.fit.score, "Fit based on title & company only"),
-          h("div", { class: "min-w-0 flex-1" },
-            h("h3", { class: "font-semibold leading-snug", text: c.name }),
-            h("p", { class: "text-sm text-white/85", text: [c.title, c.company].filter(Boolean).join(" · ") || "—" }),
-            c.location ? h("p", { class: "text-xs text-white/60", text: c.location }) : null,
-            h("p", { class: "text-xs text-white/50", text: "Fit " + c.fit.score + "/100, based on title & company only" + (c.fit.missing.length ? " · missing: " + c.fit.missing.slice(0, 3).join(", ") : "") }),
-            st.email ? h("p", { class: "mt-1 text-sm text-white", text: "Email: " + st.email }) : null,
-            st.mobile ? h("p", { class: "text-sm text-white", text: "Mobile: " + st.mobile }) : null,
-            st.error ? notice("error", st.error) : null,
-            actions, confirmBox)));
-    }
-    function renderMarket() {
-      clear(market);
-      if (!prospeoOn || !jd.req) return;
-      var s = mk.status;
-      var box = h("section", { class: "space-y-3 rounded-2xl border border-line bg-card/80 p-3" },
-        h("div", { class: "flex flex-wrap items-start justify-between gap-2" },
-          h("div", null, h("h2", { class: "text-lg font-semibold", text: "In the market (Prospeo)" }),
-            h("p", { class: "text-sm text-white/70", text: "People outside Atlas who fit the role. Search costs 1 credit per page of 25; contacts only on request." })),
-          s ? h("span", { class: "text-xs text-white/50", text: fmt(s.remaining) + " credits left · today " + s.usedToday + " of " + s.cap + " used" }) : null));
-      market.appendChild(box);
-      if (mk.error) box.appendChild(notice("error", mk.error));
-      if (!mk.filters) {
-        box.appendChild(h("button", { type: "button", class: "sd-btn-secondary", disabled: mk.preparing, onclick: prepare, text: mk.preparing ? "Preparing…" : "Prepare a market search (free)" }));
+    function render() {
+      clear(root);
+      var v = st.v, s = v.search;
+      root.appendChild(sHead(s.brief.title || "Search", [s.brief.company, s.project ? "Atlas job: " + s.project.name : null, s.contract === "freelance" ? "Freelance" : "Permanent", "created " + sDate(s.createdAt) + " by " + s.createdBy].filter(Boolean).join(" · "),
+        h("a", { class: "sd-btn-link", href: "/sourcing/searches", text: "All searches" })));
+      var sw = sSwitches(v.switches);
+      if (sw) root.appendChild(sw);
+      if (st.msg) root.appendChild(sBanner(st.msg[0], st.msg[1]));
+      if (s.error) root.appendChild(sBanner("error", "Stopped: " + s.error));
+      if (s.status === "draft") { renderBrief(s); return; }
+      if (s.status === "running") {
+        root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
+          h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Searching… step: " + s.phase + " · " + s.counts.raw + " profiles so far"),
+          h("ol", { class: "sd-s-log" }, s.log.slice(-12).map(function (l) { return h("li", { text: l }); })),
+          h("p", { class: "sd-o-small sd-muted", text: "Keep this page open to follow it; the server also continues it every few minutes." })));
         return;
       }
-      var f = mk.filters;
-      var sen = h("div", { class: "flex flex-wrap gap-2" }, SENIORITIES.map(function (v) {
-        var cb = h("input", { type: "checkbox", class: "h-4 w-4", checked: f.seniority.indexOf(v) >= 0, onchange: function (e) {
-          f.seniority = e.target.checked ? f.seniority.concat([v]) : f.seniority.filter(function (x) { return x !== v; }); } });
-        return h("label", { class: "flex items-center gap-1 text-xs text-white/80" }, cb, v);
-      }));
-      box.appendChild(h("div", { class: "grid gap-2 sm:grid-cols-2" },
-        field("Job titles (one per line, similar titles match too)", f.titles.join("\n"), function (v) { f.titles = lines(v); }, { lines: true, rows: 4 }),
-        field("Keywords (one per line, max 5)", f.keywords.join("\n"), function (v) { f.keywords = lines(v); }, { lines: true, rows: 4 }),
-        field("Locations (Prospeo names, one per line)", f.locations.join("\n"), function (v) { f.locations = lines(v); }, { lines: true, rows: 2 }),
-        h("div", { class: "grid grid-cols-2 gap-2" },
-          field("Years min.", f.yearsMin, function (v) { f.yearsMin = v === "" ? null : parseInt(v, 10); }, { type: "number" }),
-          field("Years max.", f.yearsMax, function (v) { f.yearsMax = v === "" ? null : parseInt(v, 10); }, { type: "number" })),
-        h("div", { class: "sm:col-span-2" }, h("span", { class: "mb-1 block text-xs uppercase tracking-wide text-white/50", text: "Seniority" }), sen)));
-      box.appendChild(h("div", { class: "flex flex-wrap items-center gap-2" },
-        h("button", { type: "button", class: "rounded-xl bg-pink px-4 py-2 text-sm font-semibold text-white hover:brightness-110 disabled:opacity-50", disabled: mk.searching,
-          onclick: function () { search(1); }, text: mk.searching ? "Searching…" : "Search the market (1 credit / 25 people)" })));
-      var d = mk.data;
-      if (!d) return;
-      box.appendChild(h("p", { class: "text-sm text-white/70", text: fmt(d.total) + " people · page " + d.page + " of " + d.totalPages + (d.credits.free ? " · this page was free (searched before)" : " · " + d.credits.charged + " credit used") }));
-      if (!d.results.length) { box.appendChild(h("p", { class: "text-sm text-white/60", text: "No one matches these filters. Widen the titles or locations." })); return; }
-      box.appendChild(h("ul", { class: "space-y-3" }, d.results.map(marketCard)));
-      if (d.totalPages > 1) {
-        box.appendChild(h("div", { class: "flex items-center justify-between gap-2 text-sm" },
-          h("button", { type: "button", class: "sd-btn-secondary", disabled: d.page <= 1 || mk.searching, onclick: function () { search(d.page - 1); }, text: "← Previous (free if seen)" }),
-          h("span", { class: "text-white/60", text: "Page " + d.page + " of " + d.totalPages }),
-          h("button", { type: "button", class: "sd-btn-secondary", disabled: d.page >= d.totalPages || mk.searching, onclick: function () { search(d.page + 1); }, text: "Next (1 credit) →" })));
-      }
+      renderResults(v);
     }
 
-    renderTop();
-    loadStatus();
-    if (prospeoOn) mkStatus();
-    if (page.jobUrl) fetchJob();
+    function renderBrief(s) {
+      var b = s.brief;
+      var f = {
+        title: sInput("title", b.title), company: sInput("company", b.company), officeCity: sInput("officeCity", b.officeCity), officeAddress: sInput("officeAddress", b.officeAddress),
+        seniority: sInput("seniority", b.seniority), titles: sArea("titles", b.titles.join("\n"), 4), keywords: sArea("keywords", b.keywords.join("\n"), 3),
+        nice: sArea("niceToHaves", b.niceToHaves.join("\n"), 3), languages: sInput("languages", b.languages.join(", ")),
+        distance: sInput("distanceKm", s.distanceKm, { type: "number", min: "5", max: "300", step: "5" }),
+        officeDays: h("select", { class: "sd-k-select", name: "officeDays" }, ["yes", "no", "unknown"].map(function (o) { return h("option", { value: o, selected: b.officeDays === o, text: o }); })),
+        contract: h("select", { class: "sd-k-select", name: "contract" }, [["permanent", "Permanent"], ["freelance", "Freelance"]].map(function (o) { return h("option", { value: o[0], selected: s.contract === o[0], text: o[1] }); })),
+        project: h("select", { class: "sd-k-select", name: "projectId" }, h("option", { value: "", text: "— pick the Atlas job —" }))
+      };
+      var musts = b.mustHaves.map(function (m) { return { text: m.text, check: m.check, allowUnverified: !!m.allowUnverified }; });
+      var mustBox = h("div", { class: "sd-o-stack-xs" });
+      function renderMusts() {
+        clear(mustBox);
+        musts.forEach(function (m, i) {
+          var t = sInput("must" + i, m.text, { "aria-label": "Must-have " + (i + 1) });
+          t.addEventListener("input", function () { m.text = t.value; });
+          var c = h("select", { class: "sd-k-select", "aria-label": "Check type " + (i + 1) }, ["years", "tech", "language", "other"].map(function (o) { return h("option", { value: o, selected: m.check === o, text: o }); }));
+          c.addEventListener("change", function () { m.check = c.value; });
+          var u = h("input", { type: "checkbox", checked: m.allowUnverified });
+          u.addEventListener("change", function () { m.allowUnverified = u.checked; });
+          t.classList.add("sd-s-grow");
+          mustBox.appendChild(h("div", { class: "sd-o-wrap sd-s-mustrow" }, t, c, h("label", { class: "sd-o-wrap-xs sd-o-small" }, u, "allow unverified (confirm on call)"),
+            h("button", { type: "button", class: "sd-btn sd-btn-sm", "aria-label": "Remove must-have " + (i + 1), text: "Remove", onclick: function () { musts.splice(i, 1); renderMusts(); } })));
+        });
+        mustBox.appendChild(h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "+ Add must-have", onclick: function () { musts.push({ text: "", check: "tech", allowUnverified: false }); renderMusts(); } }));
+      }
+      renderMusts();
+      function fillProjects(list) {
+        list.forEach(function (p) { f.project.appendChild(h("option", { value: p.id, selected: s.project && s.project.id === p.id, text: (p.company ? p.company + " · " : "") + p.name })); });
+        if (s.project && !list.some(function (p) { return p.id === s.project.id; })) f.project.appendChild(h("option", { value: s.project.id, selected: true, text: s.project.name }));
+      }
+      if (st.projects) fillProjects(st.projects);
+      else api("/api/sourcing/projects").then(function (r) { st.projects = r.projects; fillProjects(r.projects); }, function (e) { st.msg = ["error", "Atlas jobs: " + e.message]; });
+      var save = h("button", { type: "button", class: "sd-btn", text: "Save brief" });
+      var start = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Start search" });
+      function payload() {
+        return { contract: f.contract.value, distanceKm: Number(f.distance.value), projectId: f.project.value, brief: {
+          title: f.title.value, company: f.company.value, officeCity: f.officeCity.value, officeAddress: f.officeAddress.value, officeDays: f.officeDays.value,
+          seniority: f.seniority.value, titles: sLines(f.titles.value), keywords: sLines(f.keywords.value), niceToHaves: sLines(f.nice.value),
+          languages: f.languages.value.split(",").map(function (x) { return x.trim(); }).filter(Boolean),
+          mustHaves: musts.filter(function (m) { return m.text.trim(); }) } };
+      }
+      save.addEventListener("click", function () { save.disabled = true; act("/api/sourcing/save", payload(), "Brief saved.").catch(function () {}); });
+      start.addEventListener("click", function () {
+        start.disabled = true;
+        act("/api/sourcing/save", payload()).then(function () { return act("/api/sourcing/start", {}); }).then(function () { poll(); }, function () { start.disabled = false; });
+      });
+      root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
+        h("h2", { class: "sd-o-h2", text: "Brief (edit before searching)" }),
+        s.jobUrl ? h("p", { class: "sd-o-small" }, "Ad: ", h("a", { href: safeHref(s.jobUrl), target: "_blank", rel: "noopener", text: s.jobUrl })) : null,
+        h("div", { class: "sd-s-grid" }, sField("Job title", f.title), sField("Company", f.company), sField("Permanent / Freelance", f.contract), sField("Atlas job", f.project),
+          sField("Office city", f.officeCity), sField("Office address", f.officeAddress), sField("Office days", f.officeDays),
+          sField("Distance limit (km, straight line)", f.distance, s.office ? "Office found on the map ✓" : "Office not found on the map: check the city (distance is then not checked)"),
+          sField("Seniority", f.seniority), sField("Languages", f.languages, "Comma-separated")),
+        h("h3", { class: "sd-o-strong", text: "Must-haves (a missing must-have excludes, whatever the score)" }), mustBox,
+        h("div", { class: "sd-s-grid" }, sField("Search titles for Prospeo (one per line)", f.titles), sField("Keywords (one per line)", f.keywords), sField("Nice-to-haves (one per line)", f.nice)),
+        h("p", { class: "sd-o-small sd-muted", text: "Limits for this search: Claude €" + s.limits.maxClaudeEur.toFixed(2) + " · Prospeo " + s.limits.maxProspeoCredits + " search credits (Settings). Searching never reveals phones." }),
+        h("div", { class: "sd-o-wrap" }, save, start)));
+    }
+
+    function renderResults(v) {
+      var s = v.search, n = s.counts;
+      var lists = { shortlist: [], excluded: [] };
+      v.candidates.forEach(function (c) { (c.status === "shortlist" || c.status === "approved" ? lists.shortlist : lists.excluded).push(c); });
+      root.appendChild(h("div", { class: "sd-o-tiles" }, [["Profiles found", n.raw], ["Shortlisted", n.shortlist], ["Approved → Atlas", n.approved], ["Excluded", n.excluded], ["Held back", n.held], ["Rejected", n.rejected]].map(function (t) {
+        return h("div", { class: "sd-card sd-o-tile sd-c-accent" }, h("span", { class: "sd-o-tile-label sd-muted", text: t[0] }), h("span", { class: "sd-o-tile-value", text: fmt(t[1]) }));
+      })));
+      var file = s.file || {};
+      var research = h("label", { class: "sd-o-wrap-xs sd-o-small" }, h("input", { type: "checkbox", checked: !!s.research.waiting, onchange: function (e) { act("/api/sourcing/research", { waiting: e.target.checked }).catch(function () {}); } }), "Waiting for LinkedIn research");
+      root.appendChild(h("div", { class: "sd-o-wrap" },
+        file.url ? h("a", { class: "sd-btn-link", href: safeHref(file.url), target: "_blank", rel: "noopener", text: "Excel in SharePoint" }) : null,
+        h("a", { class: "sd-btn-link", href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }),
+        h("button", { type: "button", class: "sd-btn", text: "Save Excel again", onclick: function () { act("/api/sourcing/publish", {}).then(load, function () {}); } }),
+        research));
+      if (file.error) root.appendChild(sBanner(file.permission ? "warn" : "error", "Excel not saved to SharePoint: " + file.error + (file.permission ? "\n" + file.permission : "")));
+      root.appendChild(h("div", { class: "sd-o-wrap", role: "tablist" }, [["shortlist", "Shortlist (" + lists.shortlist.length + ")"], ["excluded", "Excluded & held back (" + lists.excluded.length + ")"], ["notes", "Notes"]].map(function (t) {
+        return h("button", { type: "button", role: "tab", "aria-selected": st.tab === t[0] ? "true" : "false", class: "sd-btn" + (st.tab === t[0] ? " sd-btn-on" : ""), text: t[1], onclick: function () { st.tab = t[0]; render(); } });
+      })));
+      if (st.tab === "notes") { root.appendChild(notes(s)); return; }
+      if (st.tab === "excluded") {
+        root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table" },
+          h("thead", null, h("tr", null, ["Name", "Company", "Title", "LinkedIn", "Reason", ""].map(function (t) { return h("th", { class: "sd-left", text: t }); }))),
+          h("tbody", null, lists.excluded.map(function (c) {
+            return h("tr", null, h("td", { class: "sd-left", text: c.name }), h("td", { class: "sd-left", text: c.company }), h("td", { class: "sd-left", text: c.title }),
+              h("td", { class: "sd-left" }, c.linkedin ? h("a", { href: safeHref(c.linkedin), target: "_blank", rel: "noopener", text: "Profile" }) : null),
+              h("td", { class: "sd-left", text: c.why || c.status }),
+              h("td", { class: "sd-left" }, c.status === "held" ? h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "Release", onclick: function (e) { e.target.disabled = true; act("/api/sourcing/release", { candidate: c.id }).catch(function () {}); } }) : null));
+          })))));
+        return;
+      }
+      var langs = s.languages || ["dutch"];
+      var head = ["Score", "Name", "Current company", "Title", "Skills for this job", "Years exp.", "Location", "Distance (km)"]
+        .concat(langs.map(function (l) { return l.charAt(0).toUpperCase() + l.slice(1); })).concat(["Employment type", "Phone", "LinkedIn", "Flags", ""]);
+      root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table sd-o-table-wide sd-s-results" },
+        h("thead", null, h("tr", null, head.map(function (t, i) { return h("th", { class: i === 0 || i === 5 || i === 7 ? null : "sd-left", text: t }); }))),
+        h("tbody", null, lists.shortlist.map(function (c) {
+          var p = c.push || {};
+          var actions = c.status === "approved" ? h("span", { class: "sd-o-strong", text: "In Atlas ✓" })
+            : h("div", { class: "sd-o-stack-xs" },
+              h("button", { type: "button", class: "sd-btn sd-btn-sm sd-btn-on", disabled: !!st.busy[c.id], text: st.busy[c.id] ? "Working…" : "Approve → Atlas", onclick: function () { approve(c); } }),
+              h("button", { type: "button", class: "sd-btn sd-btn-sm", disabled: !!st.busy[c.id], text: "Reject", onclick: function () { act("/api/sourcing/reject", { candidate: c.id }).catch(function () {}); } }),
+              p.state === "error" ? h("span", { class: "sd-o-small sd-s-err", text: p.error }) : null);
+          return h("tr", null,
+            h("td", { class: "sd-o-num-strong", text: c.score === null ? "—" : String(c.score), title: c.reason || "" }),
+            h("td", { class: "sd-left" }, h("div", { class: "sd-o-stack-xxs" }, h("span", { class: "sd-o-strong", text: c.name }), c.reason ? h("span", { class: "sd-o-small sd-muted", text: c.reason }) : null)),
+            h("td", { class: "sd-left", text: c.company }), h("td", { class: "sd-left", text: c.title }),
+            h("td", { class: "sd-left", text: (c.skills || []).join(", ") }),
+            h("td", { text: c.years === null ? "Unverified" : String(c.years) }),
+            h("td", { class: "sd-left", text: c.location || "Unknown" }),
+            h("td", { text: c.distanceKm === null ? "—" : String(c.distanceKm) }),
+            langs.map(function (l) { return h("td", { class: "sd-left", text: c[l] || "Unknown" }); }),
+            h("td", { class: "sd-left", text: c.employment }),
+            h("td", { class: "sd-left", text: c.phone || "" }),
+            h("td", { class: "sd-left" }, c.linkedin ? h("a", { href: safeHref(c.linkedin), target: "_blank", rel: "noopener", text: "Profile" }) : null),
+            h("td", { class: "sd-left" }, h("ul", { class: "sd-s-flags" }, (c.flags || []).map(function (x) { return h("li", { text: x }); }))),
+            h("td", { class: "sd-left" }, actions));
+        })))));
+    }
+    function approve(c) {
+      st.busy[c.id] = true; render();
+      // first call without confirm: the server answers what will happen (credits, Atlas job)
+      api("/api/sourcing/approve", { method: "POST", body: { id: id, candidate: c.id, confirm: false } }).then(function (v) {
+        st.v = v; st.msg = v.message ? [/^Not finished/.test(v.message) ? "error" : "ok", v.message] : null; st.busy[c.id] = false; render();
+      }, function (e) {
+        if (e.code !== "CONFIRM_REQUIRED") { st.msg = ["error", e.message]; st.busy[c.id] = false; render(); return; }
+        confirmDialog("Approve → Atlas", e.message, "Approve").then(function (yes) {
+          if (!yes) { st.busy[c.id] = false; render(); return; }
+          act("/api/sourcing/approve", { candidate: c.id, confirm: true }).catch(function () {}).then(function () { st.busy[c.id] = false; render(); });
+        });
+      });
+    }
+    function notes(s) {
+      var b = s.brief, u = s.usage;
+      var rows = [["Job ad", s.jobUrl], ["Atlas job", s.project ? s.project.name + " · " + s.project.company : ""], ["Contract", s.contract], ["Office", [b.officeAddress, b.officeCity].filter(Boolean).join(", ") + " · office days: " + b.officeDays],
+        ["Distance limit", s.distanceKm + " km (straight line)"], ["Seniority", b.seniority], ["Must-haves", b.mustHaves.map(function (m) { return m.text + " [" + m.check + "]" + (m.allowUnverified ? " (unverified allowed)" : ""); }).join("\n")],
+        ["Nice-to-haves", b.niceToHaves.join("\n")], ["Languages", b.languages.join(", ")], ["Searched titles", (u.titles && u.titles.length ? u.titles : b.titles).join(", ")], ["Searched location", u.location || "Belgium"],
+        ["Keywords", b.keywords.join(", ")], ["Clients held back", s.clients.join(", ")],
+        ["Prospeo search credits", u.prospeoCredits + " of " + s.limits.maxProspeoCredits], ["Claude spend", "€" + Number(u.claudeEur).toFixed(3) + " in " + u.claudeCalls + " calls (limit €" + Number(s.limits.maxClaudeEur).toFixed(2) + ")"],
+        ["Progress log", s.log.join("\n")]];
+      return h("div", { class: "sd-card sd-o-pad" }, h("dl", { class: "sd-k-dl" }, rows.filter(function (r) { return String(r[1] || "").trim(); }).map(function (r) {
+        return h("div", { class: "sd-s-note" }, h("dt", { class: "sd-o-label", text: r[0] }), h("dd", { class: "sd-o-text sd-s-pre", text: r[1] }));
+      })));
+    }
+    load();
+  }
+
+  // ---- LinkedIn research queue (for a Claude-in-Chrome task): plain labelled inputs, never reveals phones
+  function sourcingResearchPage() {
+    clear(app);
+    var root = h("div", { class: "sd-o sd-o-stack" });
+    app.appendChild(root);
+    function load() {
+      api("/api/sourcing/research").then(render, function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
+    }
+    function render(d) {
+      clear(root);
+      root.appendChild(sHead("LinkedIn research", "Searches waiting for LinkedIn research. Add people found on LinkedIn; each goes through the same rules and Claude scoring. Phones are never revealed here."));
+      if (!d.searches.length) { root.appendChild(h("p", { class: "sd-o-text sd-muted", id: "research-empty", text: "No search is waiting for LinkedIn research." })); return; }
+      d.searches.forEach(function (s) {
+        var fid = "research-" + s.id;
+        var fields = [["name", "Name", "text", true], ["linkedin", "LinkedIn URL", "url", true], ["company", "Current company"], ["title", "Current title"], ["location", "Location (city, country)"],
+          ["years", "Years of experience"], ["dutch", "Dutch evidence"], ["employment", "Employment type (employee, freelance, own company…)"], ["skills", "Skills"], ["notes", "Notes (experience, dates)"]];
+        var inputs = {};
+        var form = h("form", { class: "sd-o-stack-s", id: fid + "-form", "data-search": s.id, "aria-label": "Add candidate to " + s.title });
+        var grid = h("div", { class: "sd-s-grid" });
+        fields.forEach(function (fd) {
+          var inp = fd[0] === "notes" || fd[0] === "skills"
+            ? h("textarea", { class: "sd-k-textarea", name: fd[0], id: fid + "-" + fd[0], rows: "3" })
+            : h("input", { class: "sd-input sd-s-input", type: fd[2] || "text", name: fd[0], id: fid + "-" + fd[0], required: !!fd[3], autocomplete: "off" });
+          inputs[fd[0]] = inp;
+          grid.appendChild(h("div", { class: "sd-s-field" }, h("label", { for: inp.id, class: "sd-o-label", text: fd[1] + (fd[3] ? " (required)" : "") }), inp));
+        });
+        var source = h("input", { type: "hidden", name: "source", value: "LinkedIn" });
+        var result = h("div", { id: fid + "-result", role: "status", "aria-live": "polite" });
+        var add = h("button", { type: "submit", class: "sd-btn sd-btn-on", id: fid + "-add", text: "Add candidate" });
+        form.appendChild(grid); form.appendChild(source); form.appendChild(h("div", { class: "sd-o-wrap" }, add)); form.appendChild(result);
+        form.addEventListener("submit", function (e) {
+          e.preventDefault();
+          add.disabled = true; clear(result);
+          var body = { id: s.id, source: "linkedin" };
+          Object.keys(inputs).forEach(function (k) { body[k] = inputs[k].value; });
+          api("/api/sourcing/research/add", { method: "POST", body: body }).then(function (v) {
+            result.appendChild(sBanner("ok", v.message || "Added."));
+            Object.keys(inputs).forEach(function (k) { inputs[k].value = ""; });
+            known.appendChild(h("li", { text: body.name + " · " + body.linkedin }));
+          }, function (err) { result.appendChild(sBanner("error", err.message)); }).then(function () { add.disabled = false; });
+        });
+        var known = h("ul", { class: "sd-s-known", id: fid + "-known" }, s.known.map(function (k) { return h("li", { text: k.name + " · " + (k.linkedin || "no LinkedIn") + " · " + k.status }); }));
+        var done = h("button", { type: "button", class: "sd-btn", id: fid + "-done", text: "Research done", onclick: function () {
+          done.disabled = true;
+          api("/api/sourcing/research/done", { method: "POST", body: { id: s.id } }).then(load, function (err) { result.appendChild(sBanner("error", err.message)); done.disabled = false; });
+        } });
+        root.appendChild(h("section", { class: "sd-card sd-o-pad sd-o-stack-s", id: fid, "aria-labelledby": fid + "-h" },
+          h("div", { class: "sd-o-between" }, h("h2", { class: "sd-o-h2", id: fid + "-h", text: s.title + " · " + s.company }), done),
+          h("p", { class: "sd-o-small sd-muted", text: (s.project ? "Atlas job: " + s.project.name + " · " : "") + (s.contract === "freelance" ? "Freelance" : "Permanent") + " · search " + s.id + " · created " + sDate(s.createdAt) }),
+          s.jobUrl ? h("p", { class: "sd-o-small" }, "Job ad: ", h("a", { href: safeHref(s.jobUrl), target: "_blank", rel: "noopener", text: s.jobUrl })) : null,
+          h("h3", { class: "sd-o-strong", text: "Rules" }), h("ul", { class: "sd-s-rules", id: fid + "-rules" }, s.rules.map(function (r) { return h("li", { text: r }); })),
+          h("h3", { class: "sd-o-strong", text: "Brief" }),
+          h("ul", { class: "sd-s-rules" }, [["Search titles", s.brief.titles.join(", ")], ["Keywords", s.brief.keywords.join(", ")], ["Nice-to-haves", s.brief.niceToHaves.join(", ")],
+            ["Languages", s.brief.languages.join(", ")], ["Seniority", s.brief.seniority], ["Office", (s.office || s.brief.officeCity || "unknown") + " · within " + s.distanceKm + " km"], ["Clients (hold back)", s.clients.join(", ")]]
+            .filter(function (r) { return r[1]; }).map(function (r) { return h("li", { text: r[0] + ": " + r[1] }); })),
+          h("details", null, h("summary", { class: "sd-o-strong", text: "Already found or excluded (" + s.known.length + "): do not add these again" }), known),
+          h("h3", { class: "sd-o-strong", text: "Add candidate" }), form));
+      });
+    }
+    load();
+  }
+
+  // ---- Settings: client list, default distance, limits, the Atlas title index
+  function sourcingSettingsPage() {
+    clear(app);
+    var root = h("div", { class: "sd-o sd-o-stack" });
+    app.appendChild(root);
+    api("/api/sourcing").then(function (d) {
+      var s = d.settings;
+      var clients = sArea("clients", s.clients.join("\n"), 6);
+      var dist = sInput("distanceKm", s.distanceKm, { type: "number", min: "5", max: "300" });
+      var eur = sInput("maxClaudeEur", s.maxClaudeEur, { type: "number", min: "0.1", max: "20", step: "0.1" });
+      var cred = sInput("maxProspeoCredits", s.maxProspeoCredits, { type: "number", min: "1", max: "40" });
+      var msg = h("div");
+      var save = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Save settings" });
+      save.addEventListener("click", function () {
+        save.disabled = true; clear(msg);
+        api("/api/sourcing/settings", { method: "POST", body: { clients: sLines(clients.value), distanceKm: Number(dist.value), maxClaudeEur: Number(eur.value), maxProspeoCredits: Number(cred.value) } })
+          .then(function () { msg.appendChild(sBanner("ok", "Saved.")); }, function (e) { msg.appendChild(sBanner("error", e.message)); }).then(function () { save.disabled = false; });
+      });
+      root.appendChild(sHead("Sourcing settings", "Applies to new searches."));
+      var sw = sSwitches(d);
+      if (sw) root.appendChild(sw);
+      root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
+        sField("SwooScale clients (one per line): their employees are held back", clients),
+        h("div", { class: "sd-s-grid" }, sField("Default distance limit (km)", dist), sField("Max Claude spend per search (€)", eur), sField("Max Prospeo search credits per search", cred, "1 credit = one page of 25 people. Phone reveals (≈10 credits) only happen on Approve.")),
+        h("div", { class: "sd-o-wrap" }, save), msg));
+      if (atlasOn) root.appendChild(indexCard());
+    }, function (e) { root.appendChild(sBanner("error", e.message)); });
+
+    // The Atlas title index (used to find matching people in the Atlas pool): build it here.
+    function indexCard() {
+      var box = h("div", { class: "sd-card sd-o-pad sd-o-stack-s" });
+      var busy = false;
+      function show(ix, note) {
+        clear(box);
+        box.appendChild(h("h2", { class: "sd-o-h2", text: "Atlas title index" }));
+        var t = !ix ? "Unknown" : ix.state === "running" ? "Building… " + (ix.phase === "members" ? "reading pool members (" + ix.poolsScanned + " of " + ix.pools + " pools)" : fmt(ix.done) + " of " + fmt(ix.total) + " people")
+          : ix.builtAt ? fmt(ix.entries) + " people · built " + sDate(ix.builtAt) + " UTC" : "Not built yet";
+        box.appendChild(h("p", { class: "sd-o-text", text: t }));
+        if (note) box.appendChild(sBanner(note[0], note[1]));
+        box.appendChild(h("div", { class: "sd-o-wrap" }, h("button", { type: "button", class: "sd-btn", disabled: busy, text: ix && ix.state === "running" ? "Continue building" : "Rebuild index",
+          onclick: function () { run(ix && ix.state === "running" ? "continue" : "start"); } })));
+      }
+      function run(action) {
+        busy = true;
+        api("/api/atlas/index", { method: "POST", body: { action: action } }).then(function (r) {
+          if (r.state === "running") { show(r); setTimeout(function () { run("continue"); }, r.result === "paused" ? 20000 : 300); return; }
+          busy = false; show(r, r.result === "done" ? ["ok", "Title index built."] : null);
+        }, function (e) { busy = false; show(null, [e.code === "REBUILD_TOO_SOON" ? "warn" : "error", e.message]); });
+      }
+      api("/api/atlas/index").then(function (ix) { show(ix); if (ix.state === "running") run("continue"); }, function () { show(null); });
+      return box;
+    }
   }
 
   // ================================================================ Dashboard page (was "Outreach"; lemlist, read-only)
@@ -2209,140 +2196,16 @@
     }, 60000);
   }
 
-  // ================================================================ Lists page (Atlas list map)
-  // Families and their Atlas lists, with "New – please review" for auto-created ones. Edits only change
-  // storage/atlas-list-map.json on our server, never Atlas.
-  function listsPage() {
-    var st = { view: null, loading: true, error: null, notice: null, refreshing: false, onlyReview: false, indexing: false };
-    var header = h("section", { class: "space-y-3 rounded-2xl border border-line bg-card/80 p-3" });
-    var msgs = h("div", { class: "space-y-2" });
-    var list = h("ul", { class: "space-y-3" });
-    clear(app);
-    if (!atlasOn) { app.appendChild(notice("warn", "Atlas is not configured. Add ATLAS_API_KEY to config.php (see DEPLOY-20I.md).")); return; }
-    app.appendChild(h("div", { class: "space-y-4" }, header, msgs, list));
-
-    function load() {
-      st.loading = true; render();
-      return api("/api/atlas/map").then(function (v) { st.view = v; st.error = null; }, function (e) { st.error = e.message; })
-        .then(function () { st.loading = false; render(); });
-    }
-    function when(iso) { return iso ? iso.replace("T", " ").slice(0, 16) + " UTC" : "never"; }
-    function refresh() {
-      st.refreshing = true; st.notice = null; render();
-      api("/api/atlas/refresh", { method: "POST", body: {} })
-        .then(function (r) {
-          st.notice = { kind: "ok", text: "Refreshed from Atlas: " + r.cleared + " cached file(s) cleared" + (r.changes.length ? "; changes:\n• " + r.changes.join("\n• ") : "; no list changes.") };
-          return load();
-        }, function (e) { st.notice = { kind: e.code === "REFRESH_TOO_SOON" ? "warn" : "error", text: e.message }; })
-        .then(function () { st.refreshing = false; render(); });
-    }
-
-    // "Rebuild index": starts a build (at most hourly) and keeps it going in ~20 s steps while this page is open.
-    function rebuild(action) {
-      st.indexing = true; st.notice = null; render();
-      api("/api/atlas/index", { method: "POST", body: { action: action } })
-        .then(function (r) {
-          if (st.view) st.view.index = r;
-          if (r.result === "done") { st.notice = { kind: "ok", text: "Title index built: " + fmt(r.entries) + " people." }; st.indexing = false; render(); return; }
-          if (r.state === "running") { render(); setTimeout(function () { rebuild("continue"); }, r.result === "paused" ? 20000 : 300); return; }
-          st.indexing = false; render();
-        }, function (e) { st.notice = { kind: e.code === "REBUILD_TOO_SOON" ? "warn" : "error", text: e.message }; st.indexing = false; render(); });
-    }
-    function indexLine(ix) {
-      if (!ix) return null;
-      var text = ix.state === "running"
-        ? "Title index: building… " + (ix.phase === "members" ? "reading pool members (" + ix.poolsScanned + " of " + ix.pools + " pools)" : fmt(ix.done) + " of " + fmt(ix.total) + " people")
-        : st.indexing ? "Title index: starting… (reading the pools takes a moment)"
-        : ix.builtAt ? "Title index: " + fmt(ix.entries) + " people · built " + when(ix.builtAt) : "Title index: not built yet";
-      return h("div", { class: "flex flex-wrap items-center gap-2 text-sm text-white/70" },
-        st.indexing ? h("span", { class: "sd-spinner" }) : null, h("span", { text: text }),
-        h("button", { type: "button", class: "sd-btn-secondary", disabled: st.indexing, onclick: function () { rebuild(ix.state === "running" ? "continue" : "start"); },
-          text: ix.state === "running" ? (st.indexing ? "Building…" : "Continue building") : "Rebuild index" }));
-    }
-
-    function renderHeader() {
-      clear(header);
-      var v = st.view;
-      var toReview = v ? v.families.filter(function (f) { return !f.reviewed; }).length : 0;
-      header.appendChild(h("div", { class: "flex flex-wrap items-start justify-between gap-2" },
-        h("div", null, h("h1", { class: "text-lg font-semibold", text: "Atlas lists" }),
-          h("p", { class: "text-sm text-white/70", text: v ? v.families.length + " families · " + toReview + " to review · last check " + when(v.discoveredAt) : "Loading…" })),
-        h("button", { type: "button", class: "sd-btn-secondary", disabled: st.refreshing, onclick: refresh, text: st.refreshing ? "Refreshing…" : "Refresh from Atlas" })));
-      header.appendChild(h("p", { class: "text-xs text-white/50", text: "New Atlas lists are picked up automatically (at most once an hour). Editing here changes only Signal Desk's matching rules (storage/atlas-list-map.json), never Atlas." }));
-      if (v) header.appendChild(indexLine(v.index));
-      if (toReview) header.appendChild(h("label", { class: "flex items-center gap-2 text-sm text-white/80" },
-        h("input", { type: "checkbox", class: "h-5 w-5", checked: st.onlyReview, onchange: function (e) { st.onlyReview = e.target.checked; renderList(); } }), "Only families to review"));
-    }
-    function renderMsgs() {
-      clear(msgs);
-      if (st.notice) msgs.appendChild(notice(st.notice.kind, st.notice.text, function () { st.notice = null; renderMsgs(); }));
-      if (st.error) msgs.appendChild(notice("error", st.error));
-      if (st.loading && !st.view) msgs.appendChild(h("p", { class: "flex items-center gap-2 text-sm text-white/70" }, h("span", { class: "sd-spinner" }), " Reading Atlas lists…"));
-    }
-
-    function familyCard(f) {
-      var kw = h("textarea", { class: fieldClass, rows: "4", "aria-label": "Keywords for " + f.name });
-      kw.value = f.keywords.join("\n");
-      var sg = h("input", { class: fieldClass, type: "text", value: f.roleSubGroups.join(", "), placeholder: "e.g. A4, G6", "aria-label": "Role Sub-Groups for " + f.name });
-      var msg = h("div");
-      var save = h("button", { type: "button", class: "rounded-xl bg-pink px-4 py-2 text-sm font-semibold text-white hover:brightness-110 disabled:opacity-50", text: f.reviewed ? "Save" : "Save & mark reviewed" });
-      save.addEventListener("click", function () {
-        save.disabled = true; clear(msg);
-        var body = { family: f.name, keywords: kw.value.split(/\n|,/), roleSubGroups: sg.value.split(/,|\n/) };
-        api("/api/atlas/map", { method: "POST", body: body }).then(function (r) {
-          f.keywords = r.keywords; f.roleSubGroups = r.roleSubGroups; f.reviewed = true;
-          kw.value = r.keywords.join("\n"); sg.value = r.roleSubGroups.join(", ");
-          msg.appendChild(h("p", { class: "text-sm font-medium text-ok", role: "status", text: "✓ Saved" }));
-          save.textContent = "Save"; renderHeader();
-          var badge = card.querySelector(".sd-review-badge"); if (badge) badge.remove();
-        }, function (e) { msg.appendChild(notice("error", e.message)); }).then(function () { save.disabled = false; });
-      });
-      var card = h("li", { class: "rounded-2xl border p-3 " + (f.reviewed ? "border-line bg-card" : "border-warn/50 bg-card-2") },
-        h("div", { class: "flex flex-wrap items-start justify-between gap-2" },
-          h("h3", { class: "font-semibold leading-snug", text: f.name }),
-          h("div", { class: "flex flex-wrap gap-1" },
-            !f.reviewed ? h("span", { class: "sd-review-badge", text: "New – please review" }) : null,
-            f.auto ? chip("auto") : null)),
-        h("ul", { class: "mt-2 space-y-1 text-sm" }, f.lists.map(function (l) {
-          return h("li", { class: "flex flex-wrap items-center gap-1.5" },
-            l.type !== "pool" ? chip(l.type, l.type === "permanent" ? "pink" : null) : null,
-            h("span", { class: l.missing ? "text-warn" : "text-white/85", text: l.name }),
-            l.missing ? h("span", { class: "sd-review-badge", text: "missing in Atlas" }) : h("span", { class: "text-xs text-white/50", text: (l.count === null ? "?" : l.count) + " members" }),
-            l.auto ? h("span", { class: "text-xs text-white/40", text: "added automatically " + (l.addedAt || "") }) : null);
-        })),
-        h("details", { class: "group mt-2" },
-          h("summary", { class: "text-sm text-white/60 hover:text-white" },
-            h("span", { class: "group-open:hidden", text: "▸ Matching rules (" + f.keywords.length + " keywords, " + f.roleSubGroups.length + " sub-groups)" }),
-            h("span", { class: "hidden group-open:inline", text: "▾ Matching rules" })),
-          h("div", { class: "mt-2 space-y-2" },
-            h("label", { class: "block text-sm" }, h("span", { class: "mb-1 block text-xs uppercase tracking-wide text-white/50", text: "Title keywords (one per line, whole words)" }), kw),
-            h("label", { class: "block text-sm" }, h("span", { class: "mb-1 block text-xs uppercase tracking-wide text-white/50", text: "Role Sub-Groups (codes like A4 or full names, comma-separated)" }), sg),
-            h("div", { class: "flex flex-wrap items-center gap-2" }, save, msg))));
-      if (!f.reviewed) card.querySelector("details").setAttribute("open", "");
-      return card;
-    }
-    function renderList() {
-      clear(list);
-      var v = st.view;
-      if (!v) return;
-      var fams = v.families.slice().sort(function (a, b) { return (a.reviewed === b.reviewed) ? 0 : a.reviewed ? 1 : -1; });
-      fams.filter(function (f) { return !st.onlyReview || !f.reviewed; }).forEach(function (f) { list.appendChild(familyCard(f)); });
-      if (v.ignoredLists.length) list.appendChild(h("li", { class: "text-xs text-white/50", text: "Ignored lists (not role families): " + v.ignoredLists.map(function (l) { return l.name; }).join("; ") }));
-      if ((v.retiredLists || []).length) list.appendChild(h("li", { class: "text-xs text-white/50" }, h("details", null,
-        h("summary", { text: "▸ Retired lists (" + v.retiredLists.length + "): the old Permanent/Freelance lists, no longer used" }),
-        h("p", { class: "mt-1", text: v.retiredLists.map(function (l) { return l.name; }).join("; ") }))));
-    }
-    function render() { renderHeader(); renderMsgs(); renderList(); }
-    load().then(function () { if (st.view && st.view.index && st.view.index.state === "running" && !st.indexing) rebuild("continue"); });
-  }
-
   if (page === "signals") signalsPage();
   else if (page === "verified") verifiedPage();
   else if (page === "hr") verifiedPage(HR_CFG);
   else if (page === "dashboard") outreachPage();
   else if (page === "calls" || page === "manual" || page === "inbox") callsPage(page);
-  else if (page === "candidates") candidatesPage();
-  else if (page === "lists") listsPage();
+  else if (page === "searches") sourcingSearchesPage();
+  else if (page === "newsearch") sourcingNewPage();
+  else if (page === "search") sourcingSearchPage();
+  else if (page === "research") sourcingResearchPage();
+  else if (page === "sourcingsettings") sourcingSettingsPage();
   if (page !== "calls" && page !== "manual" && page !== "inbox") refreshInboxBadge();
   (function () { // phone: the top tabs scroll sideways inside the bar; bring the active one into view (the page itself does not move)
     var nav = document.querySelector(".sd-top-nav"), on = nav && nav.querySelector(".sd-top-tab-on");

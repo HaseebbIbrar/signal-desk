@@ -18,6 +18,7 @@ final class Config
         'ANTHROPIC_BACKEND', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'ANTHROPIC_MONTHLY_LIMIT_EUR', 'ANTHROPIC_USD_TO_EUR',
         'PROSPEO_BACKEND', 'PROSPEO_API_KEY', 'PROSPEO_DAILY_CREDIT_CAP',
         'LEMLIST_BACKEND', 'LEMLIST_API_KEY', 'LEMLIST_WEBHOOK_SECRET', 'LEMLIST_USER_MAP', 'LEMLIST_SHARED_SENDER', 'LEMLIST_SENDER_ALLOWED', 'LEMLIST_ATTRIBUTION', 'LEMLIST_SHOW_STOPPED', 'LEMLIST_WRITES',
+        'SOURCING_WRITES', 'SOURCING_SHAREPOINT', 'SOURCING_DRIVE_ID', 'SOURCING_FOLDER', 'SOURCING_MAX_CLAUDE_EUR', 'SOURCING_MAX_PROSPEO_CREDITS',
     ];
 
     /** @return array<string,string> validated settings */
@@ -98,6 +99,23 @@ final class Config
         $w = strtolower(trim((string) ($c['LEMLIST_WRITES'] ?? '')));
         if (!in_array($w, ['', 'on', 'off'], true)) throw new ConfigError('LEMLIST_WRITES must be on or off.');
         $c['LEMLIST_WRITES'] = $w === 'on' ? 'on' : 'off';
+        // Candidate Sourcing switches: off by default (Approve → Atlas also needs ATLAS_WRITES; the Excel upload needs Graph)
+        foreach (['SOURCING_WRITES', 'SOURCING_SHAREPOINT'] as $k) {
+            $v = strtolower(trim((string) ($c[$k] ?? '')));
+            if (!in_array($v, ['', 'on', 'off'], true)) throw new ConfigError("$k must be on or off.");
+            $c[$k] = $v === 'on' ? 'on' : 'off';
+        }
+        if ($c['SOURCING_SHAREPOINT'] === 'on' && $c['WORKBOOK_BACKEND'] === 'graph' && ($c['SOURCING_DRIVE_ID'] ?? '') === '' && $c['GRAPH_DRIVE_ID'] === '') {
+            throw new ConfigError('SOURCING_SHAREPOINT is on but no drive is set (GRAPH_DRIVE_ID or SOURCING_DRIVE_ID).');
+        }
+        if (($c['SOURCING_DRIVE_ID'] ?? '') !== '' && !preg_match('/^[A-Za-z0-9!_.-]{6,200}$/', $c['SOURCING_DRIVE_ID'])) throw new ConfigError('SOURCING_DRIVE_ID looks wrong.');
+        if (($c['SOURCING_FOLDER'] ?? '') !== '' && !preg_match('/^[A-Za-z0-9 _-]{1,60}$/', $c['SOURCING_FOLDER'])) throw new ConfigError('SOURCING_FOLDER: letters, digits, spaces, - and _ only (one folder).');
+        if (($c['SOURCING_MAX_CLAUDE_EUR'] ?? '') !== '' && (!is_numeric($c['SOURCING_MAX_CLAUDE_EUR']) || (float) $c['SOURCING_MAX_CLAUDE_EUR'] <= 0 || (float) $c['SOURCING_MAX_CLAUDE_EUR'] > 20)) {
+            throw new ConfigError('SOURCING_MAX_CLAUDE_EUR must be a number between 0 and 20.');
+        }
+        if (($c['SOURCING_MAX_PROSPEO_CREDITS'] ?? '') !== '' && (!ctype_digit($c['SOURCING_MAX_PROSPEO_CREDITS']) || (int) $c['SOURCING_MAX_PROSPEO_CREDITS'] < 1 || (int) $c['SOURCING_MAX_PROSPEO_CREDITS'] > 40)) {
+            throw new ConfigError('SOURCING_MAX_PROSPEO_CREDITS must be a whole number between 1 and 40.');
+        }
         $c['LEMLIST_SHOW_STOPPED'] = in_array(strtolower(trim((string) ($c['LEMLIST_SHOW_STOPPED'] ?? ''))), ['1', 'true', 'yes'], true) ? 'true' : 'false';
         if ($c['APP_ENV'] === 'production' && $c['APP_ORIGIN'] === '') {
             throw new ConfigError('APP_ORIGIN must be set in production (e.g. https://signals.swooscale.com).');

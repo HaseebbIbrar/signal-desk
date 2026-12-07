@@ -12,8 +12,11 @@ final class Nav
         'signals' => ['bd', '/bd/signals', 'Signals'],
         'verified' => ['bd', '/bd/verified', 'Verified'],
         'hr' => ['bd', '/bd/hr', 'HR signals'],
-        'candidates' => ['sourcing', '/sourcing/candidates', 'Candidates'],
-        'lists' => ['sourcing', '/sourcing/lists', 'Lists'],
+        'searches' => ['sourcing', '/sourcing/searches', 'Searches'],
+        'newsearch' => ['sourcing', '/sourcing/new', 'New search'],
+        'research' => ['sourcing', '/sourcing/research', 'LinkedIn research'],
+        'sourcingsettings' => ['sourcing', '/sourcing/settings', 'Settings'],
+        'search' => ['sourcing', '/sourcing/search', 'Search'], // one search (?id=…), opened from Searches: not a sub-tab
         'dashboard' => ['dashboard', '/dashboard', 'Dashboard'],
         'calls' => ['calls', '/calls/tasks', 'Call tasks'],
         'manual' => ['calls', '/calls/manual', 'Manual tasks'],
@@ -22,14 +25,16 @@ final class Nav
     /** top tab => [label, pages in order, needs] */
     public const TOPS = [
         'bd' => ['Business Development', ['signals', 'verified', 'hr'], null],
-        'sourcing' => ['Candidate Sourcing', ['candidates', 'lists'], null],
+        'sourcing' => ['Candidate Sourcing', ['searches', 'newsearch', 'research', 'sourcingsettings'], null],
         'dashboard' => ['Dashboard', ['dashboard'], 'lemlist'],
         'calls' => ['Calls', ['calls', 'manual'], 'lemlist'],
         'inbox' => ['Inbox', ['inbox'], 'lemlist'],
     ];
     /** old path => new path (query kept) */
-    public const OLD = ['/signals' => '/bd/signals', '/verified' => '/bd/verified', '/hr' => '/bd/hr', '/candidates' => '/sourcing/candidates',
-        '/lists' => '/sourcing/lists', '/outreach' => '/dashboard'];
+    public const OLD = ['/signals' => '/bd/signals', '/verified' => '/bd/verified', '/hr' => '/bd/hr', '/candidates' => '/sourcing/new',
+        '/lists' => '/sourcing/searches', '/outreach' => '/dashboard',
+        // the old Candidate Desk screens (Dec 2026: replaced by Candidate Sourcing)
+        '/sourcing/candidates' => '/sourcing/new', '/sourcing/lists' => '/sourcing/searches'];
     public const FILE = 'nav-prefs.json';
 
     public static function pageFor(string $path): ?string
@@ -38,10 +43,10 @@ final class Nav
         return null;
     }
 
-    /** Sub-pages of a top tab that exist with this config (Lists needs Atlas). */
+    /** Sub-pages of a top tab. */
     public static function subs(string $top, array $config): array
     {
-        return array_values(array_filter(self::TOPS[$top][1], fn ($p) => $p !== 'lists' || Atlas::mode($config) !== 'off'));
+        return self::TOPS[$top][1];
     }
 
     /** @return list<string> top tabs shown with this config */
@@ -95,7 +100,7 @@ final class Nav
     public static function remember(string $page, string $storageDir, string $email): void
     {
         $top = self::PAGES[$page][0] ?? null;
-        if (!$top || count(self::TOPS[$top][1]) < 2) return;
+        if (!$top || count(self::TOPS[$top][1]) < 2 || !in_array($page, self::TOPS[$top][1], true)) return;
         $k = self::key($email);
         $cur = JsonStore::read("$storageDir/" . self::FILE, [])[$k][$top] ?? null;
         if ($cur === $page) return;

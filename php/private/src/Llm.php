@@ -291,6 +291,8 @@ final class MockLlm implements Llm
         $data = match ($purpose) {
             'jd_parse' => self::parse((string) ($d['jobDescription'] ?? '')),
             'jd_score' => self::score($d['requirements'] ?? [], $d['candidates'] ?? []),
+            'sourcing_brief' => self::brief((string) ($d['jobDescription'] ?? '')),
+            'sourcing_score' => self::sourcingScore($d['brief'] ?? [], $d['candidates'] ?? []),
             default => [],
         };
         $this->spend?->record($this->eurPerCall);
@@ -317,6 +319,70 @@ final class MockLlm implements Llm
             'clearance' => str_contains($lower, 'clearance') ? 'Security clearance required' : '',
             'contractType' => str_contains($lower, 'freelance') ? 'freelance' : 'permanent',
         ];
+    }
+
+    /** Candidate Sourcing brief from an advert with "Title:", "Company:", "Office:", "Must:", "Nice:" lines (tests and mock mode). */
+    private static function brief(string $jd): array
+    {
+        $line = fn (string $k) => preg_match('~^\s*' . $k . '\s*:\s*(.+)$~mi', $jd, $m) ? trim($m[1]) : '';
+        $lower = strtolower($jd);
+        $title = $line('Title') ?: trim((string) strtok($jd, "
+"));
+        $must = [];
+        foreach (preg_match_all('~^\s*Must\s*:\s*(.+)$~mi', $jd, $mm) ? $mm[1] : [] as $t) {
+            $t = trim($t);
+            $check = preg_match('~years~i', $t) ? 'years' : (preg_match('~dutch|french|english~i', $t) ? 'language' : 'tech');
+            $must[] = ['text' => $t, 'check' => $check];
+        }
+        $nice = preg_match_all('~^\s*Nice\s*:\s*(.+)$~mi', $jd, $nn) ? array_map('trim', $nn[1]) : [];
+        $langs = [];
+        foreach (['dutch' => 'Dutch', 'french' => 'French', 'english' => 'English'] as $k => $v) if (str_contains($lower, $k)) $langs[] = $v;
+        $titles = array_values(array_filter(array_map('trim', explode(',', $line('Search') ?: $title))));
+        return ['title' => $title, 'company' => $line('Company'), 'officeCity' => $line('Office'), 'officeAddress' => $line('Address'),
+            'officeDays' => str_contains($lower, 'remote') ? 'no' : (str_contains($lower, 'office days') ? 'yes' : 'unknown'),
+            'contractType' => str_contains($lower, 'freelance') ? 'freelance' : 'permanent', 'mustHaves' => $must, 'niceToHaves' => $nice, 'languages' => $langs,
+            'seniority' => str_contains($lower, 'senior') ? 'senior' : 'medior', 'searchTitles' => $titles, 'keywords' => array_slice(Skills::extract($jd), 0, 8)];
+    }
+
+    /** Candidate Sourcing scores: must-haves met when their text is in the profile; years from the job dates. Never more than the profile shows. */
+    private static function sourcingScore(array $brief, array $candidates): array
+    {
+        $out = [];
+        foreach ($candidates as $c) {
+            $p = (string) ($c['profile'] ?? '');
+            $low = strtolower($p);
+            $years = null;
+            $yearsEv = '';
+            if (preg_match_all('~\((\d{4})~', $p, $ym)) {
+                $years = max(0, 2026 - min(array_map('intval', $ym[1])));
+                $yearsEv = 'since ' . min($ym[1]);
+            }
+            $mh = [];
+            $met = 0;
+            foreach ($brief['mustHaves'] ?? [] as $m) {
+                $t = strtolower((string) $m['text']);
+                if (($m['check'] ?? '') === 'years' && preg_match('~(\d+)~', $t, $n)) {
+                    $st = $years === null ? 'not_visible' : ($years >= (int) $n[1] ? 'met' : 'missing');
+                    $ev = $years === null ? '' : $yearsEv;
+                } else {
+                    $word = trim((string) preg_replace('~^(experience with|knowledge of|fluent|strong)\s+~', '', $t));
+                    $st = $word !== '' && str_contains($low, $word) ? 'met' : 'not_visible';
+                    $ev = $st === 'met' ? "\"$word\" in the profile" : '';
+                }
+                if ($st === 'met') $met++;
+                $mh[] = ['index' => (int) $m['index'], 'status' => $st, 'evidence' => $ev];
+            }
+            $langs = preg_match('~^Languages: (.+)$~mi', $p, $lm) ? array_map('trim', explode(',', $lm[1])) : [];
+            $emp = 'unclear';
+            $empEv = '';
+            if (preg_match('~freelance|self-employed~i', $p, $em)) { $emp = 'freelance'; $empEv = $em[0]; }
+            elseif (preg_match('~^Current: (.+ at .+)$~m', $p, $em)) { $emp = 'employee'; $empEv = $em[1]; }
+            $skills = array_values(array_filter(array_map('strval', $brief['keywords'] ?? []), fn ($k) => $k !== '' && str_contains($low, strtolower($k))));
+            $out[] = ['ref' => (string) ($c['ref'] ?? ''), 'score' => min(100, 40 + 15 * $met + 5 * count($skills)), 'reason' => "$met must-haves visible on the profile",
+                'skills' => $skills, 'years' => $years, 'yearsEvidence' => $yearsEv, 'languagesListed' => $langs,
+                'profileLanguage' => preg_match('~(ervaring|werkzaam|bij)~i', $p) ? 'dutch' : 'unknown', 'employment' => $emp, 'employmentEvidence' => $empEv, 'mustHaves' => $mh];
+        }
+        return ['results' => $out];
     }
 
     private static function score(array $req, array $candidates): array
