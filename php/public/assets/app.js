@@ -638,6 +638,37 @@
     return off.length ? sBanner("warn", off.join("\n")) : null;
   }
 
+  // "Delete search" (search page + dashboard): confirmation with the "keep as already known" tick box (default off).
+  // s = {id, title, company, createdAt, project}. Resolves {deleted, message} or null (cancelled); errors are thrown.
+  function sDeleteSearch(s) {
+    return new Promise(function (resolve, reject) {
+      var name = (s.title || "(untitled)") + (s.company ? " – " + s.company : "");
+      var dlg = h("dialog", { class: "sd-k-dialog", "aria-labelledby": "sd-s-del-title" });
+      var keep = h("input", { type: "checkbox", id: "sd-s-del-keep", disabled: !s.project });
+      var msg = h("div", { class: "sd-o-stack-xs" });
+      var ok = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Delete search" });
+      var done = function (v) { try { dlg.close(); } catch (e) { /* ignore */ } dlg.remove(); resolve(v); };
+      dlg.appendChild(h("div", { class: "sd-o-stack-s" },
+        h("h2", { id: "sd-s-del-title", class: "sd-o-h2", text: "Delete search" }),
+        h("p", { class: "sd-k-dialog-text", text: "Delete '" + name + "' (" + String(s.createdAt || "").slice(0, 10) + ")? This removes the search, its shortlist, reserve, excluded list and notes from Signal Desk. People already approved to Atlas stay in Atlas. This can't be undone." }),
+        h("p", { class: "sd-k-dialog-text", text: "The Excel file in SharePoint is not deleted. Delete the Excel file in Searches yourself if you don't need it." }),
+        h("label", { class: "sd-o-wrap-xs sd-o-small", for: "sd-s-del-keep" }, keep, s.project ? "Keep these people as 'already known' for this Atlas job (" + s.project.name + ")" : "Keep these people as 'already known' (not possible: no Atlas job chosen)"),
+        h("p", { class: "sd-o-small sd-muted", text: "Leave it off for a test search, so these people are not blocked in future searches." }),
+        msg,
+        h("div", { class: "sd-k-dialog-actions" }, h("button", { type: "button", class: "sd-btn", onclick: function () { done(null); }, text: "Cancel" }), ok)));
+      ok.addEventListener("click", function () {
+        ok.disabled = true; ok.textContent = "Deleting…"; clear(msg);
+        api("/api/sourcing/delete", { method: "POST", body: { id: s.id, confirm: true, keepKnown: keep.checked } }).then(done, function (e) {
+          ok.disabled = false; ok.textContent = "Delete search"; msg.appendChild(sBanner("error", e.message));
+        });
+      });
+      dlg.addEventListener("cancel", function (e) { e.preventDefault(); done(null); });
+      document.body.appendChild(dlg);
+      if (dlg.showModal) dlg.showModal(); else dlg.setAttribute("open", "");
+      dlg.querySelector(".sd-btn").focus();
+    });
+  }
+
   // ---- Searches (dashboard)
   function sourcingSearchesPage() {
     clear(app);
@@ -650,6 +681,8 @@
         h("a", { class: "sd-btn-link sd-btn-on", href: "/sourcing/new", text: "New search" })));
       var sw = sSwitches(d);
       if (sw) root.appendChild(sw);
+      var flash = sessionStorage.getItem("sd-s-deleted");
+      if (flash) { sessionStorage.removeItem("sd-s-deleted"); root.appendChild(sBanner("ok", flash)); }
       if (!d.searches.length) { root.appendChild(h("p", { class: "sd-o-text sd-muted", text: "No searches yet. Start one with New search." })); return; }
       var rows = d.searches.map(function (s) {
         var c = s.counts || {};
@@ -662,11 +695,15 @@
           h("td", { class: "sd-left", text: status }),
           h("td", { text: fmt(c.shortlist) }), h("td", { text: fmt(c.reserve || 0) }), h("td", { text: fmt((c.excluded || 0) + (c.held || 0) + (c.rejected || 0)) }), h("td", { text: fmt(c.approved) }),
           h("td", { class: "sd-left" }, s.file && s.file.url ? h("a", { href: safeHref(s.file.url), target: "_blank", rel: "noopener", text: "Excel (SharePoint)" })
-            : s.status === "done" || s.status === "linkedin" ? h("a", { href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }) : null));
+            : s.status === "done" || s.status === "linkedin" ? h("a", { href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }) : null),
+          h("td", null, h("button", { type: "button", class: "sd-btn sd-btn-sm sd-btn-icon", title: "Delete search", "aria-label": "Delete search " + (s.title || "(untitled)") + (s.company ? " – " + s.company : "") + " (" + String(s.createdAt || "").slice(0, 10) + ")",
+            text: "×", onclick: function () {
+              sDeleteSearch(s).then(function (r) { if (r) { sessionStorage.setItem("sd-s-deleted", r.message); sourcingSearchesPage(); } });
+            } })));
       });
       root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table sd-o-table-wide" },
-        h("thead", null, h("tr", null, ["Date", "Job", "Company", "Atlas job", "Status", "Shortlisted", "Reserve", "Excluded / held", "Approved", "File"].map(function (t, i) {
-          return h("th", { class: i < 5 || i === 9 ? "sd-left" : null, text: t });
+        h("thead", null, h("tr", null, ["Date", "Job", "Company", "Atlas job", "Status", "Shortlisted", "Reserve", "Excluded / held", "Approved", "File", ""].map(function (t, i) {
+          return h("th", { class: i < 5 || i === 9 ? "sd-left" : null, text: t, "aria-label": i === 10 ? "Delete" : null });
         }))), h("tbody", null, rows))));
     }, function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
   }
@@ -748,7 +785,12 @@
       clear(root);
       var v = st.v, s = v.search;
       root.appendChild(sHead(s.brief.title || "Search", [s.brief.company, s.project ? "Atlas job: " + s.project.name : null, s.contract === "freelance" ? "Freelance" : "Permanent", "created " + sDate(s.createdAt) + " by " + s.createdBy].filter(Boolean).join(" · "),
-        h("a", { class: "sd-btn-link", href: "/sourcing/searches", text: "All searches" })));
+        h("div", { class: "sd-o-wrap" }, h("a", { class: "sd-btn-link", href: "/sourcing/searches", text: "All searches" }),
+          h("button", { type: "button", class: "sd-btn", text: "Delete search", onclick: function () {
+            sDeleteSearch({ id: s.id, title: s.brief.title, company: s.brief.company, createdAt: s.createdAt, project: s.project }).then(function (r) {
+              if (r) { st.deleted = true; sessionStorage.setItem("sd-s-deleted", r.message); window.location.href = "/sourcing/searches"; }
+            });
+          } }))));
       var sw = sSwitches(v.switches);
       if (sw) root.appendChild(sw);
       // one source of truth for LinkedIn: while a run is in progress the server's banner replaces any older LinkedIn message
