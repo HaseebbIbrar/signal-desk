@@ -1678,7 +1678,24 @@ TXT;
         return ['searches' => $this->store->all(($this->now)())] + $this->status();
     }
 
+    /**
+     * The search page data. Display only: phone, email, skills and gaps are not sent to the page (they stay in the search file and the
+     * Excel, see fullView); "In Atlas" / "CV on file" become badges, the languages one short summary.
+     */
     public function view(string $id): array
+    {
+        $v = $this->fullView($id);
+        foreach ($v['candidates'] as &$c) {
+            $c['inAtlas'] = $c['status'] === 'approved' || ($v['search']['source'] === self::CHAT ? $c['inAtlas'] === 'Yes' : $c['atlasLinked']);
+            $c['cvOnFile'] = ($c['cvOnFile'] ?? '') === 'Yes';
+            unset($c['phone'], $c['email'], $c['skills'], $c['gaps'], $c['atlasLinked']);
+        }
+        unset($c);
+        return $v;
+    }
+
+    /** Every column of every candidate (the Excel file and view()). */
+    private function fullView(string $id): array
     {
         $s = $this->store->get($id);
         if (self::lost($s)) {
@@ -1693,12 +1710,13 @@ TXT;
         foreach ($cands as $c) {
             $out[] = ['id' => $c['id'], 'source' => $c['sources'] ?? [$c['source']], 'name' => $c['name'], 'company' => $c['company'], 'title' => $c['title'], 'linkedin' => $c['linkedin'],
                 'location' => $c['location'], 'distanceKm' => $c['distanceKm'], 'score' => $c['score'], 'reason' => $c['reason'], 'skills' => $c['skills'],
-                'years' => $c['years'], 'dutch' => $c['dutch'] ?? null, 'french' => $c['french'] ?? null, 'english' => $c['english'] ?? null,
+                'years' => $c['years'], 'dutch' => $c['dutch'] ?? null, 'french' => $c['french'] ?? null, 'english' => $c['english'] ?? null, 'languages' => self::languageSummary($c),
+                'atlasLinked' => ($c['atlasId'] ?? '') !== '', 'inAtlas' => '', 'cvOnFile' => '',
                 'employment' => SourcingRules::EMPLOYMENT_LABELS[$c['employment']] ?? 'Unclear', 'flags' => $c['flags'], 'mustHaves' => $c['mustHaves'], 'status' => $c['status'],
                 'why' => $c['why'], 'phone' => $c['status'] === 'approved' ? $c['phone'] : null, 'email' => $c['status'] === 'approved' ? $c['email'] : null,
                 'push' => $c['push'] ? ['state' => $c['push']['state'], 'error' => $c['push']['error'] ?? null, 'steps' => $c['push']['steps'] ?? []] : null,
                 'linkedinStatus' => self::liStatus($c), 'changes' => $c['changes'], 'known' => !empty($c['known']), 'ready' => self::readyFor($s, $c)];
-            if ($chat) { // the chat's own results: contact details shown like approved people (JP's own research, stored in the search only)
+            if ($chat) { // the chat's own results (phone, email, skills and gaps stay in the search file and the Excel, not on screen)
                 $x = $c['chat'] ?? [];
                 $out[count($out) - 1] = array_replace($out[count($out) - 1], ['phone' => $c['phone'], 'email' => $c['email'], 'phoneVerified' => $x['phoneVerified'] ?? 'None',
                     'employmentType' => ($x['employmentType'] ?? '') !== '' ? $x['employmentType'] : (SourcingRules::EMPLOYMENT_LABELS[$c['employment']] ?? 'Unclear'),
@@ -1718,6 +1736,29 @@ TXT;
             'source' => $s['source'] ?? 'auto', 'briefText' => $chat ? $s['jobText'] : null, 'chat' => $chat ? self::chatState($s) : null, 'mandatoryLangs' => self::mandatoryLangs($s),
             'known' => ['earlier' => $s['known']['earlier'], 'atlas' => $s['known']['atlas'], 'excluded' => count(array_filter($s['candidates'], fn ($c) => !empty($c['known'])))]],
             'candidates' => $out] + ['switches' => $this->status()];
+    }
+
+    /**
+     * The search page's Languages column: the languages the person has, e.g. "French (native), English (professional), Dutch (likely)".
+     * From the stored French / English / Dutch fields; "Unknown", "Unconfirmed", "No"… are left out; "–" when none is known.
+     */
+    public static function languageSummary(array $c): string
+    {
+        $out = [];
+        foreach (['french' => 'French', 'english' => 'English', 'dutch' => 'Dutch'] as $k => $name) {
+            $v = trim((string) preg_replace('~\s+~u', ' ', (string) ($c[$k] ?? '')));
+            if ($v === '' || preg_match('~^(unknown|unconfirmed|not confirmed|not known|not listed|none|no|nee|non|n/a|na|-|–|—|\?)(\W|$)~iu', $v)) continue;
+            if (preg_match('~^(yes|ja|oui|true|y)\W*$~iu', $v)) { $out[] = $name; continue; }
+            if (preg_match('~^likely\b~iu', $v)) $level = 'likely';
+            elseif (preg_match('~^listed on (the )?profile\b~iu', $v)) $level = 'listed';
+            else {
+                $level = mb_strtolower((string) preg_replace('~^(yes|ja|oui)\s*[,:;–-]\s*~iu', '', $v));
+                $level = trim((string) preg_replace('~\s*\(.*$~u', '', $level)) ?: $level; // "Native (mother tongue)" -> "native"
+                if (mb_strlen($level) > 24) $level = (preg_match('~^(.{1,24})\s~u', $level, $m) ? $m[1] : mb_substr($level, 0, 23)) . '…'; // at a word end
+            }
+            $out[] = "$name ($level)";
+        }
+        return $out ? implode(', ', $out) : '–';
     }
 
     /**
@@ -3088,7 +3129,7 @@ TXT;
     public function excel(string $id): array
     {
         $s = $this->store->get($id);
-        $v = $this->view($id);
+        $v = $this->fullView($id);
         if (($s['source'] ?? '') === self::CHAT) return $this->chatExcel($s, $v);
         $cands = [self::COLUMNS];
         $ready = [self::COLUMNS];

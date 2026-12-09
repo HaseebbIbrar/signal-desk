@@ -132,6 +132,13 @@ function t_src_by(array $view, string $name): array
     fail("no candidate $name");
 }
 
+/** The stored candidate (every field; the page view leaves out phone, email, skills and gaps). */
+function t_src_raw(Sourcing $s, string $id, string $name): array
+{
+    foreach ((new \ReflectionProperty($s, 'store'))->getValue($s)->get($id)['candidates'] as $c) if ($c['name'] === $name) return $c;
+    fail("no candidate $name");
+}
+
 test('sourcing places: Belgian towns (NL/FR/EN names, postcodes), regions, countries, straight-line km', function () {
     $gent = BePlaces::find('Ghent, Flemish Region, Belgium');
     ok($gent !== null && $gent['region'] === 'F', 'Ghent is in Flanders');
@@ -197,7 +204,7 @@ test('sourcing: every rule gives a reason (distance, abroad, freelance, founder,
     eq('unverified', $a['mustHaves'][2]['status']);
     eq(80, $a['score'], '"allow unverified" must-haves cost no points');
     eq(11, $a['years']);
-    eq(['Python', 'Airflow'], $a['skills']);
+    eq(['Python', 'Airflow'], t_src_raw($s, $id, 'Alice Janssens')['skills']);
     eq('Employee', $a['employment']);
     ok(str_contains(t_src_by($v, 'Bob Visser')['why'], 'outside Belgium'), 'abroad');
     ok(preg_match('~Lives \d+ km from the office \(limit 120 km\)~', t_src_by($v, 'Carl Lambert')['why']) === 1, 'distance');
@@ -359,7 +366,8 @@ test('sourcing approve → Atlas: reveal once, create person, add to the job (fi
     $a = t_src_by($r, 'Alice Janssens');
     eq('approved', $a['status']);
     eq('done', $a['push']['state']);
-    eq('+32 470 11 22 33', $a['phone']);
+    eq('+32 470 11 22 33', t_src_raw($s, $id, 'Alice Janssens')['phone']);
+    ok(!array_key_exists('phone', $a) && !array_key_exists('email', $a), 'contact details not on the page (they are in Atlas)');
     eq(1, $pros->count('/enrich-person'));
     $enrich = array_values(array_filter($pros->calls, fn ($c) => $c[0] === '/enrich-person'))[0][1];
     eq(['data' => ['person_id' => 'p1'], 'only_verified_email' => true, 'enrich_mobile' => true], $enrich);
