@@ -241,8 +241,9 @@ test('sourcing chat Ready for JP: shortlisted + phone Verified + employment type
     ok(preg_match('~^\d+ km from the office \(limit 120 km\)$~', $why('Eva Far')) === 1, $why('Eva Far'));
     eq('lives outside Belgium', $why('Fay Abroad'));
     eq('phone not verified', $why('Hal Nophone'));
-    // freelance brief: the freelancer is the one that matches
-    $f = $s->createChat(t_chat_text(['Engagement' => 'Freelance']), ['needed' => 5])['search']['id'];
+    // freelance brief: the freelancer is the one that matches (another client: the same people under the same Atlas job would be
+    // "already found in an earlier search" once the clock passes a second)
+    $f = $s->createChat(t_chat_text(['Engagement' => 'Freelance', 'Client' => 'Other Client BV']), ['needed' => 5])['search']['id'];
     $s->addBulk($f, json_encode([t_chat_row('Carl', 'Freelance', 88, ['employment_type' => 'Freelance']), t_chat_row('Anna', 'Ready', 90)]));
     eq(['Carl Freelance'], array_values(array_column(array_filter($s->view($f)['candidates'], fn ($c) => $c['ready']), 'name')));
     // Excel: Ready for JP sheet first
@@ -273,4 +274,29 @@ test('sourcing chat approve → Atlas: the imported phone and email are used fir
     eq('candidate.x@example.test', $b['email']);
     $log = json_encode($GLOBALS['__events']);
     ok(!str_contains($log, '470 12 34') && !str_contains($log, '@mail.example') && !str_contains($log, 'candidate.x@'), 'no contact data in the audit log');
+});
+
+test('sourcing Atlas jobs: cached 2 minutes; "↻ Refresh Atlas jobs" (fresh) reloads at once; at most 60 refreshes an hour per user', function () {
+    [$s, $atlas] = t_src();
+    $t0 = time();
+    $s->now = fn () => $t0;
+    eq(Sourcing::PROJECTS_TTL, 120);
+    $n = count($s->projects());
+    eq(2, $n);
+    $calls = $atlas->calls;
+    $s->projects();
+    eq($calls, $atlas->calls, 'cached');
+    $s->now = fn () => $t0 + 119;
+    $s->projects();
+    eq($calls, $atlas->calls, 'still cached at 1:59');
+    $s->now = fn () => $t0 + 121;
+    $s->projects();
+    ok($atlas->calls > $calls, 'reloaded after 2 minutes');
+    $calls = $atlas->calls;
+    eq($n, count($s->projects(true)));
+    ok($atlas->calls > $calls, 'fresh skips the cache');
+    $lim = new \SignalDesk\SourcingLimiter(sys_get_temp_dir() . '/sd-lim-' . bin2hex(random_bytes(4)) . '.json');
+    for ($i = 0; $i < 60; $i++) $lim->hit('jp', 'projects');
+    throws(fn () => $lim->hit('jp', 'projects'), AppError::class, 'Atlas job refreshes');
+    $lim->hit('other', 'projects');
 });
