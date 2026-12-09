@@ -608,6 +608,26 @@
   // ================================================================ Candidate Sourcing (Searches · New search · LinkedIn research · Settings · one search)
   // Job ad -> Claude brief (JP edits) -> background search (Prospeo + Atlas pool, rules, Claude scoring) -> shortlist ->
   // "Approve → Atlas" (behind SOURCING_WRITES + ATLAS_WRITES). Nothing here ever contacts a candidate. No inline styles (CSP).
+  /** "↻ Refresh Atlas jobs" next to an Atlas job dropdown: reloads the list from Atlas (no cache), keeps the first option and the choice. */
+  function sHasOption(sel, value) { return Array.prototype.some.call(sel.options, function (o) { return o.value === value; }); }
+  function sRefreshJobs(sel, fill) {
+    var note = h("span", { class: "sd-o-small sd-muted", role: "status", "aria-live": "polite" });
+    var b = h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "↻ Refresh Atlas jobs" });
+    b.addEventListener("click", function () {
+      b.disabled = true;
+      note.textContent = "Loading…";
+      api("/api/sourcing/projects?fresh=1").then(function (d) {
+        var keep = sel.value, list = d.projects || [];
+        while (sel.options.length > 1) sel.remove(1);
+        fill(list, keep);
+        if (keep && !Array.prototype.some.call(sel.options, function (o) { return o.value === keep; })) sel.value = "";
+        else sel.value = keep;
+        sel.dispatchEvent(new Event("change"));
+        note.textContent = "Updated – " + list.length + (list.length === 1 ? " job" : " jobs");
+      }, function (e) { note.textContent = e.message; }).then(function () { b.disabled = false; });
+    });
+    return h("span", { class: "sd-o-wrap-xs" }, b, note);
+  }
   function sField(label, input, hint) {
     var id = input.id || ("sf-" + Math.random().toString(36).slice(2, 9));
     input.id = id;
@@ -721,15 +741,16 @@
     var project = h("select", { class: "sd-k-select", id: "brief-project", name: "projectId" }, h("option", { value: "", text: "Match automatically (company + title)" }));
     var needed = sInput("needed", "", { id: "brief-needed", type: "number", min: "5", max: "200", step: "1", placeholder: "from the brief (default 50)" });
     var contract = h("select", { class: "sd-k-select", id: "brief-contract", name: "contract" }, [["", "From the brief"], ["permanent", "Permanent"], ["freelance", "Freelance"]].map(function (o) { return h("option", { value: o[0], text: o[1] }); }));
+    var projField = sField("Atlas job", project);
+    projField.appendChild(sRefreshJobs(project, function (list) { loaded = true; fillBrief(list); }));
     var more = h("details", { class: "sd-s-more", id: "brief-more" }, h("summary", { class: "sd-o-small", text: "More options (filled in automatically)" }),
-      h("div", { class: "sd-s-grid" }, sField("Atlas job", project), sField("Candidates needed", needed, "5 to 200; empty = the number in the brief, else 50."), sField("Permanent / Freelance", contract)));
+      h("div", { class: "sd-s-grid" }, projField, sField("Candidates needed", needed, "5 to 200; empty = the number in the brief, else 50."), sField("Permanent / Freelance", contract)));
     var loaded = false;
+    function fillBrief(list) { list.forEach(function (p) { if (sHasOption(project, p.id)) return; project.appendChild(h("option", { value: p.id, text: p.name + (p.company ? " · " + p.company : "") })); }); }
     more.addEventListener("toggle", function () {
       if (!more.open || loaded) return;
       loaded = true;
-      api("/api/sourcing/projects").then(function (d) {
-        (d.projects || []).forEach(function (p) { project.appendChild(h("option", { value: p.id, text: p.name + (p.company ? " · " + p.company : "") })); });
-      }, function () { /* no Atlas list: matched automatically, or chosen later on the search page */ });
+      api("/api/sourcing/projects").then(function (d) { fillBrief(d.projects || []); }, function () { /* no Atlas list: matched automatically, or chosen later on the search page */ });
     });
     var msg = h("div", { class: "sd-o-stack-s", id: "brief-result", role: "status", "aria-live": "polite" });
     var go = h("button", { type: "button", class: "sd-btn sd-btn-on", id: "brief-send", text: "Send to Claude" });
@@ -893,12 +914,15 @@
         mustBox.appendChild(h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "+ Add must-have", onclick: function () { musts.push({ text: "", check: "tech", allowUnverified: false }); renderMusts(); } }));
       }
       renderMusts();
-      function fillProjects(list) {
-        list.forEach(function (p) { f.project.appendChild(h("option", { value: p.id, selected: s.project && s.project.id === p.id, text: (p.company ? p.company + " · " : "") + p.name })); });
+      function fillProjects(list, keep) {
+        if (keep !== undefined) { list.forEach(function (p) { if (sHasOption(f.project, p.id)) return; f.project.appendChild(h("option", { value: p.id, text: (p.company ? p.company + " · " : "") + p.name })); }); st.projects = list; return; }
+        list.forEach(function (p) { if (sHasOption(f.project, p.id)) return; f.project.appendChild(h("option", { value: p.id, selected: s.project && s.project.id === p.id, text: (p.company ? p.company + " · " : "") + p.name })); });
         if (s.project && !list.some(function (p) { return p.id === s.project.id; })) f.project.appendChild(h("option", { value: s.project.id, selected: true, text: s.project.name }));
       }
       if (st.projects) fillProjects(st.projects);
       else api("/api/sourcing/projects").then(function (r) { st.projects = r.projects; fillProjects(r.projects); }, function (e) { st.msg = ["error", "Atlas jobs: " + e.message]; });
+      var projAuto = sField("Atlas job", f.project);
+      projAuto.appendChild(sRefreshJobs(f.project, fillProjects));
       var save = h("button", { type: "button", class: "sd-btn", text: "Save brief" });
       var start = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Start search" });
       function payload() {
@@ -916,7 +940,7 @@
       root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
         h("h2", { class: "sd-o-h2", text: "Brief (edit before searching)" }),
         s.jobUrl ? h("p", { class: "sd-o-small" }, "Ad: ", h("a", { href: safeHref(s.jobUrl), target: "_blank", rel: "noopener", text: s.jobUrl })) : null,
-        h("div", { class: "sd-s-grid" }, sField("Job title", f.title), sField("Company", f.company), sField("Permanent / Freelance", f.contract), sField("Atlas job", f.project), sField("Candidates needed", f.needed, "5 to 200"),
+        h("div", { class: "sd-s-grid" }, sField("Job title", f.title), sField("Company", f.company), sField("Permanent / Freelance", f.contract), projAuto, sField("Candidates needed", f.needed, "5 to 200"),
           sField("Office city", f.officeCity), sField("Office address", f.officeAddress), sField("Office days", f.officeDays),
           sField("Distance limit (km, straight line)", f.distance, s.office ? "Office found on the map ✓" : "Office not found on the map: check the city (distance is then not checked)"),
           sField("Seniority", f.seniority), sField("Languages", f.languages, "Comma-separated")),
@@ -1020,18 +1044,18 @@
         btn.disabled = true; act("/api/sourcing/save", { projectId: sel.value }, "Atlas job linked.").catch(function () {});
       } });
       sel.addEventListener("change", function () { btn.disabled = !sel.value; });
+      var fillSel = function (list) { list.forEach(function (p) { if (sHasOption(sel, p.id)) return; sel.appendChild(h("option", { value: p.id, text: p.name + (p.company ? " · " + p.company : ""), selected: s.project && s.project.id === p.id })); }); };
+      var refresh = sRefreshJobs(sel, fillSel);
       var loadList = function () {
-        api("/api/sourcing/projects").then(function (d) {
-          (d.projects || []).forEach(function (p) { sel.appendChild(h("option", { value: p.id, text: p.name + (p.company ? " · " + p.company : ""), selected: s.project && s.project.id === p.id })); });
-        }, function (e) { box.appendChild(h("span", { class: "sd-o-small sd-s-err", text: e.message })); });
+        api("/api/sourcing/projects").then(function (d) { fillSel(d.projects || []); }, function (e) { box.appendChild(h("span", { class: "sd-o-small sd-s-err", text: e.message })); });
       };
       if (s.project) {
         box.appendChild(h("span", { class: "sd-o-text", text: "Atlas job: " + s.project.name + (s.project.company ? " · " + s.project.company : "") }));
-        var change = h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "Change", onclick: function () { change.remove(); box.appendChild(sel); box.appendChild(btn); loadList(); } });
+        var change = h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "Change", onclick: function () { change.remove(); box.appendChild(sel); box.appendChild(btn); box.appendChild(refresh); loadList(); } });
         box.appendChild(change);
       } else {
         box.appendChild(h("span", { class: "sd-o-text sd-o-strong", id: "search-project-none", text: "Atlas job: not linked – choose" }));
-        box.appendChild(sel); box.appendChild(btn); loadList();
+        box.appendChild(sel); box.appendChild(btn); box.appendChild(refresh); loadList();
       }
       return box;
     }

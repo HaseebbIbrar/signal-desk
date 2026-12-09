@@ -482,13 +482,15 @@ final class Sourcing
 
     // ------------------------------------------------------------------ Atlas jobs
 
-    /** Open Atlas jobs (state active), cached 10 minutes (ids, roles and company names only). */
+    /** Open Atlas jobs (state active), cached 2 minutes (ids, roles and company names only); $fresh skips the cache ("↻ Refresh Atlas jobs"). */
+    public const PROJECTS_TTL = 120;
+
     public function projects(bool $fresh = false): array
     {
         if (!$this->atlas) return [];
         $file = $this->store->dir . '/../' . self::PROJECTS_FILE;
         $c = JsonStore::read($file, null);
-        if (!$fresh && is_array($c) && ($c['t'] ?? 0) > ($this->now)() - 600) return $c['projects'];
+        if (!$fresh && is_array($c) && ($c['t'] ?? 0) > ($this->now)() - self::PROJECTS_TTL) return $c['projects'];
         $out = [];
         for ($page = 1; $page <= 10; $page++) {
             $r = $this->atlas->get('/api/v1/projects', ['state' => 'active', 'page' => $page, 'pageSize' => 100]);
@@ -3224,8 +3226,8 @@ final class LinkedInTask
 /** Per-user hourly limits for the costly sourcing actions (timestamps only, storage/sourcing-limits.json). */
 final class SourcingLimiter
 {
-    public const LIMITS = ['brief' => 30, 'approve' => 60, 'research' => 120, 'verify' => 150, 'linkedin' => 10, 'bulk' => 60, 'delete' => 30];
-    private const WHAT = ['brief' => 'job ads read', 'approve' => 'approvals', 'research' => 'LinkedIn people added', 'verify' => 'LinkedIn checks', 'linkedin' => 'LinkedIn task starts', 'bulk' => 'bulk saves', 'delete' => 'searches deleted'];
+    public const LIMITS = ['brief' => 30, 'approve' => 60, 'research' => 120, 'verify' => 150, 'linkedin' => 10, 'bulk' => 60, 'delete' => 30, 'projects' => 60];
+    private const WHAT = ['brief' => 'job ads read', 'approve' => 'approvals', 'research' => 'LinkedIn people added', 'verify' => 'LinkedIn checks', 'linkedin' => 'LinkedIn task starts', 'bulk' => 'bulk saves', 'delete' => 'searches deleted', 'projects' => 'Atlas job refreshes'];
     /** @var callable(): int */
     public $now;
 

@@ -255,7 +255,7 @@ final class App
                     'atlas/map' => $this->requireAtlas()->mapView(),
                     'sourcing' => $this->sourcing($user['email'])->list(),
                     'sourcing/search' => $this->sourcing($user['email'])->view(self::str($_GET['id'] ?? '', 40)),
-                    'sourcing/projects' => ['projects' => $this->sourcing($user['email'])->projects(($_GET['fresh'] ?? '') === '1')],
+                    'sourcing/projects' => ['projects' => $this->sourcingProjects($user['email'], ($_GET['fresh'] ?? '') === '1')],
                     'sourcing/research' => $this->sourcing($user['email'])->researchQueue(),
                     'sourcing/file' => $this->sourcingFile(self::str($_GET['id'] ?? '', 40), $user['email']),
                     'atlas/cv' => ['url' => $this->requireAtlas()->cvUrl(self::str($_GET['personId'] ?? '', 64))
@@ -428,6 +428,13 @@ final class App
     {
         if ($this->sourcingSvc) return $this->sourcingSvc;
         return $this->sourcingSvc = Sourcing::make($this->config, $user, (string) ($this->config['PRIVATE_DIR'] ?? dirname(__DIR__)), $this->atlas());
+    }
+
+    /** Open Atlas jobs; "↻ Refresh Atlas jobs" (fresh) skips the 2-minute cache and is limited per user. */
+    private function sourcingProjects(string $user, bool $fresh): array
+    {
+        if ($fresh) $this->limiter()->hit($user, 'projects');
+        return $this->sourcing($user)->projects($fresh);
     }
 
     private function limiter(): SourcingLimiter
