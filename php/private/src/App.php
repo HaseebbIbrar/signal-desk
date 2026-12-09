@@ -278,7 +278,7 @@ final class App
                 $this->json(['error' => 'Expected JSON', 'code' => 'BAD_CONTENT_TYPE'], 415);
                 return;
             }
-            $max = str_ends_with($route, '-bulk') ? self::MAX_BODY_BULK : (str_starts_with($route, 'jd/') || str_starts_with($route, 'sourcing/') ? self::MAX_BODY_JD : self::MAX_BODY);
+            $max = str_ends_with($route, '-bulk') || $route === 'sourcing/chat' ? self::MAX_BODY_BULK : (str_starts_with($route, 'jd/') || str_starts_with($route, 'sourcing/') ? self::MAX_BODY_JD : self::MAX_BODY);
             $raw = (string) file_get_contents('php://input', false, null, 0, $max + 1);
             if (strlen($raw) > $max) throw new ValidationError('Request is too large');
             $body = json_decode($raw, true);
@@ -320,6 +320,10 @@ final class App
                 'sourcing/brief' => (function () use ($body, $user) {
                     $this->limiter()->hit($user['email'], 'brief');
                     return $this->sourcing($user['email'])->createBrief($body['jobUrl'] ?? null, $body['jobText'] ?? null, $body['needed'] ?? null);
+                })(),
+                'sourcing/chat' => (function () use ($body, $user) {
+                    $this->limiter()->hit($user['email'], 'brief');
+                    return $this->sourcing($user['email'])->createChat($body['text'] ?? null, ['needed' => $body['needed'] ?? null, 'contract' => $body['contract'] ?? null, 'projectId' => $body['projectId'] ?? null]);
                 })(),
                 'sourcing/save' => $this->sourcing($user['email'])->save(self::str($body['id'] ?? '', 40), $body),
                 'sourcing/start' => (function () use ($body, $user) {

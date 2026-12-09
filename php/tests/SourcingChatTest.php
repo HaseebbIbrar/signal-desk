@@ -1,0 +1,276 @@
+<?php
+// Candidate Sourcing "Claude chat" searches: JP pastes a brief (any format), Claude reads it once, our Claude chat "Candidates
+// filtering and scoring" does the research and writes its full results back with Bulk add (its score kept, ranked, top N shortlisted).
+declare(strict_types=1);
+
+use SignalDesk\AppError;
+use SignalDesk\MockAtlas;
+use SignalDesk\Sourcing;
+use SignalDesk\SourcingRules;
+use SignalDesk\SourcingStore;
+use SignalDesk\ValidationError;
+
+function t_chat_text(array $over = []): string
+{
+    $l = $over + ['Title' => 'Security Architect', 'Client' => 'Example MSSP NV', 'Location' => 'Gent', 'Engagement' => 'Permanent', 'Target' => '6 candidates'];
+    $out = '';
+    foreach ($l as $k => $v) if ($v !== null) $out .= "$k: $v\n";
+    return $out . "Must: 10 years experience\nMust: French\nMust: Python\nNice: Kubernetes\nWeight: Must-haves = 40%\nWeight: Experience = 30%\n"
+        . "Include: Nina Named (referred by the client)\nExclude: Xavier Skip (works at the client)\n"
+        . "NEVERHACK / Thales style brief: the client builds a SOC for critical infrastructure and wants a hands-on architect.";
+}
+
+/** A Bulk add row from the chat (snake_case, every field). */
+function t_chat_row(string $first, string $last, int $score, array $over = []): array
+{
+    $slug = strtolower("$first-$last");
+    return $over + ['first_name' => $first, 'last_name' => $last, 'linkedin_url' => "https://www.linkedin.com/in/$slug", 'current_title' => 'Security Architect',
+        'current_company' => "Comp $last NV", 'location' => 'Gent, Belgium', 'employment_type' => 'Permanent', 'freelance_evidence' => '', 'phone' => '+32 470 12 34 ' . sprintf('%02d', $score),
+        'phone_verified' => 'Verified', 'email' => "$slug@mail.example", 'french' => 'Fluent', 'english' => 'Native', 'score' => $score,
+        'score_breakdown' => ['Must-haves' => 40, 'Experience' => $score - 40], 'skills' => ['Python' => 'Yes', 'Kubernetes' => 'No'], 'in_atlas' => false, 'cv_on_file' => true,
+        'gaps' => 'No cloud certificate', 'notes' => "$first: SOC architect since 2015"];
+}
+
+function t_chat_raw(Sourcing $s, string $id, string $name): array
+{
+    foreach ((new \ReflectionProperty($s, 'store'))->getValue($s)->get($id)['candidates'] as $c) if ($c['name'] === $name) return $c;
+    fail("no candidate $name");
+}
+
+test('sourcing chat brief: one paste, Claude reads it once (title, client, location, engagement, target, must-haves, weights, include / exclude); Atlas job matched; nothing runs', function () {
+    [$s, , $pros, , $llm] = t_src();
+    $text = t_chat_text();
+    $v = $s->createChat("  $text  ");
+    $x = $v['search'];
+    eq('claude', $x['source']);
+    eq('claude', $x['status']);
+    eq('Waiting for Claude – 0 of 6 found', $x['label']);
+    eq(6, $x['needed']);
+    eq('permanent', $x['contract']);
+    eq(['Security Architect', 'Example MSSP NV', 'Gent'], [$x['brief']['title'], $x['brief']['company'], $x['brief']['officeCity']]);
+    eq(['10 years experience', 'French', 'Python'], array_column($x['brief']['mustHaves'], 'text'));
+    eq([['criterion' => 'Must-haves', 'weight' => '40%'], ['criterion' => 'Experience', 'weight' => '30%']], $x['brief']['weights']);
+    eq([['name' => 'Nina Named', 'linkedin' => '', 'note' => 'referred by the client']], $x['brief']['include']);
+    eq('Xavier Skip', $x['brief']['exclude'][0]['name']);
+    eq($text, $x['briefText'], 'the full original brief is kept');
+    eq(MockAtlas::uuid('proj-1'), $x['project']['id'], 'the only open Atlas job of the client');
+    eq(['french'], $x['mandatoryLangs']);
+    ok($x['office'] !== null, 'office found on the map');
+    eq(['sourcing_chat_brief'], $llm->purposes, 'Claude reads the brief once');
+    eq([], $pros->calls, 'no Prospeo');
+    eq('claude', $s->step($x['id'])['search']['status'], 'no automatic run');
+    eq([], $s->running(), 'never stepped by the cron');
+    eq(1, $x['known']['atlas'] ?? null, 'already-known list built for the Atlas job');
+    $ev = array_values(array_filter($GLOBALS['__events'], fn ($e) => $e['type'] === 'sourcing_brief'));
+    eq('claude chat', $ev[0]['kind']);
+    eq('matched', $ev[0]['project']);
+    // More options override what the brief says; an empty target = 50; freelance from the brief
+    $o = $s->createChat($text, ['needed' => 12, 'contract' => 'freelance'])['search'];
+    eq([12, 'freelance'], [$o['needed'], $o['contract']]);
+    $f = $s->createChat(t_chat_text(['Engagement' => 'Freelance (6 months)', 'Target' => null]))['search'];
+    eq([50, 'freelance'], [$f['needed'], $f['contract']]);
+    // input errors: nothing is sent to Claude
+    $n = count($llm->purposes);
+    throws(fn () => $s->createChat(str_repeat('x', 50001)), ValidationError::class, 'at most 50,000 characters');
+    throws(fn () => $s->createChat('too short'), ValidationError::class, 'Paste the job brief');
+    throws(fn () => $s->createChat($text, ['needed' => 2]), ValidationError::class, 'Candidates needed');
+    throws(fn () => $s->createChat($text, ['projectId' => MockAtlas::uuid('nope')]), ValidationError::class, 'not open');
+    eq($n, count($llm->purposes));
+    ok(mb_strlen($s->createChat(str_repeat('Brief line. ', 4166))['search']['briefText']) > 49000, 'up to 50,000 characters');
+});
+
+test('sourcing chat Atlas job: matched only when clear, else "not linked – choose"; choosing it later builds the already-known list and moves known people to Excluded', function () {
+    $p = [['id' => 'a', 'name' => 'Security Architect', 'company' => 'Acme NV'], ['id' => 'b', 'name' => 'Data Engineer', 'company' => 'Acme NV'], ['id' => 'c', 'name' => 'Developer', 'company' => 'Solo NV']];
+    eq('a', Sourcing::matchProject($p, 'ACME nv', 'Senior Security Architect'));
+    eq(null, Sourcing::matchProject($p, 'Acme NV', 'Project Manager'), 'two jobs at the client, no title match: unsure');
+    eq('c', Sourcing::matchProject($p, 'Solo NV', 'Anything'), 'the only job of that client');
+    eq(null, Sourcing::matchProject($p, '', 'Security Architect'), 'no client');
+    eq(null, Sourcing::matchProject($p, 'Other NV', 'Security Architect'));
+
+    [$s] = t_src();
+    $x = $s->createChat(t_chat_text(['Client' => 'Unknown Client BV']))['search'];
+    eq(null, $x['project']);
+    ok(in_array('Atlas job: not linked – choose it on the search page', $x['log'], true), json_encode($x['log']));
+    $r = $s->addBulk($x['id'], json_encode([t_chat_row('Jan', 'Already', 91, ['linkedin_url' => 'https://www.linkedin.com/in/example-person-005/'])]));
+    eq('Saved – shortlisted (91/100)', $r['results'][0]['message'], 'not known yet: no Atlas job');
+    throws(fn () => $s->approve($x['id'], t_chat_raw($s, $x['id'], 'Jan Already')['id'], true), ValidationError::class, 'no Atlas job');
+    throws(fn () => $s->save($x['id'], ['brief' => ['title' => 'X']]), AppError::class, 'cannot change');
+    $v = $s->save($x['id'], ['projectId' => MockAtlas::uuid('proj-1')]);
+    eq('Security Architect', $v['search']['project']['name']);
+    eq(1, $v['search']['known']['atlas']);
+    eq('excluded', t_src_by($v, 'Jan Already')['status']);
+    eq('Already in Atlas job (Rejected)', t_src_by($v, 'Jan Already')['why']);
+    ok((bool) preg_grep('~^Atlas job linked by ~', $v['search']['log']));
+});
+
+test('sourcing chat research page: "Waiting for Claude" oldest first with the full brief, target, Atlas job and already-known list; Start research / Research done', function () {
+    [$s] = t_src();
+    $t0 = time();
+    $s->now = fn () => $t0;
+    $a = $s->createChat(t_chat_text())['search']['id'];
+    $s->now = fn () => $t0 + 60;
+    $b = $s->createChat(t_chat_text(['Title' => 'SOC Analyst']))['search']['id'];
+    $q = $s->researchQueue();
+    eq([$a, $b], array_column($q['claude'], 'id'), 'oldest first');
+    eq([], $q['searches'], 'not in the LinkedIn research list');
+    $w = $q['claude'][0];
+    eq(t_chat_text(), $w['briefText']);
+    eq(6, $w['needed']);
+    eq('Security Architect', $w['project']['name']);
+    eq('Waiting for Claude – 0 of 6 found', $w['label']);
+    $jan = array_values(array_filter($w['known'], fn ($k) => $k['reason'] === 'Already in Atlas job (Rejected)'));
+    eq(1, count($jan));
+    eq('https://www.linkedin.com/in/example-person-005', $jan[0]['linkedin']);
+    // Start research: "Claude researching since HH:MM"; no LinkedIn run is started or recorded
+    $q = $s->researchStart($a);
+    $since = Sourcing::brussels($t0 + 60)->format('H:i');
+    eq("Claude researching since $since – 0 of 6 found", $q['claude'][0]['label']);
+    eq(null, $s->runInProgress());
+    throws(fn () => $s->deleteSearch($a, false), AppError::class, 'Claude is researching this search');
+    // the chat's people are listed as known in this search
+    $s->addBulk($a, json_encode([t_chat_row('Anna', 'Top', 92)]));
+    $w = array_values(array_filter($s->researchQueue()['claude'], fn ($x) => $x['id'] === $a))[0];
+    ok(in_array('https://www.linkedin.com/in/anna-top', array_column($w['known'], 'linkedin'), true));
+    // Research done: Done (X of N), off the list
+    $v = $s->researchDone($a);
+    eq('done', $v['search']['status']);
+    eq('Done (1 of 6)', $v['search']['label']);
+    eq([$b], array_column($s->researchQueue()['claude'], 'id'));
+    $rows = array_column($s->list()['searches'], null, 'id');
+    eq('claude', $rows[$a]['source']);
+    eq('Done (1 of 6)', $rows[$a]['label']);
+    // the chat can still save results after Done
+    eq(true, $s->addBulk($a, json_encode([t_chat_row('Late', 'Find', 70)]))['results'][0]['ok']);
+});
+
+test('sourcing chat Bulk add: the full results keep the chat\'s score (no re-scoring), top N shortlisted, rest Reserve; excluded rows, already known, named excludes, duplicates and bad rows per row', function () {
+    [$s, , $pros, , $llm] = t_src();
+    $id = $s->createChat(t_chat_text(), ['needed' => 5])['search']['id'];
+    $rows = [
+        t_chat_row('Anna', 'Top', 92), t_chat_row('Ben', 'Two', 88), t_chat_row('Carl', 'Three', 80), t_chat_row('Dina', 'Four', 75), t_chat_row('Eva', 'Five', 70),
+        t_chat_row('Fred', 'Six', 60),                                                                                       // 6th: Reserve
+        ['first_name' => 'Lou', 'last_name' => 'Lille', 'linkedin_url' => 'https://www.linkedin.com/in/lou-lille', 'excluded' => true, 'reason' => 'Lives in Lille (France)'],
+        t_chat_row('Jan', 'Already', 95, ['linkedin_url' => 'https://www.linkedin.com/in/example-person-005']),             // in the Atlas job
+        t_chat_row('Xavier', 'Skip', 90),                                                                                    // named in the brief: exclude
+        t_chat_row('Nina', 'Named', 50),                                                                                     // named: include (Reserve)
+        t_chat_row('Anna', 'Top', 99),                                                                                       // duplicate in the batch
+        t_chat_row('Bad', 'Score', 150),
+        t_chat_row('Bad', 'Phone', 70, ['phone_verified' => 'Maybe']),
+        ['linkedin_url' => 'https://www.linkedin.com/in/no-name', 'score' => 50],
+        ['name' => 'No Reason', 'excluded' => true],
+        t_chat_row('Bad', 'Url', 60, ['linkedin_url' => 'https://example.com/me']),
+    ];
+    $before = $llm->purposes;
+    $r = $s->addBulk($id, json_encode($rows));
+    eq('Bulk add: 10 of 16 saved', $r['message']);
+    $msg = array_column($r['results'], 'message');
+    eq('Saved – shortlisted (92/100)', $msg[0]);
+    eq('Saved – shortlisted (70/100)', $msg[4]);
+    eq('Saved – Reserve (60/100)', $msg[5]);
+    eq('Saved – excluded: Excluded by Claude: Lives in Lille (France)', $msg[6]);
+    eq('Saved – excluded: Already in Atlas job (Rejected)', $msg[7]);
+    eq('Saved – excluded: Named in the brief: exclude (works at the client)', $msg[8]);
+    eq('Saved – Reserve (50/100)', $msg[9]);
+    eq('Duplicate of row 1 in this save', $msg[10]);
+    eq('score must be a number from 0 to 100.', $msg[11]);
+    eq('phone_verified must be Verified, Unverified or None.', $msg[12]);
+    eq('Give name, or first_name + last_name.', $msg[13]);
+    eq('An excluded row needs a reason.', $msg[14]);
+    eq('linkedin_url must be a linkedin.com/in/… link.', $msg[15]);
+    eq(['Bad Score', 'Bad Phone'], [$r['results'][11]['who'], $r['results'][12]['who']]);
+    eq($before, $llm->purposes, 'no Claude re-scoring');
+    eq([], $pros->calls, 'no Prospeo');
+    $v = $s->view($id);
+    eq([5, 2, 3], [$v['search']['counts']['shortlist'], $v['search']['counts']['reserve'], $v['search']['counts']['excluded']]);
+    eq('Waiting for Claude – 5 of 5 found', $v['search']['label']);
+    $a = t_src_by($v, 'Anna Top');
+    eq(92, $a['score']);
+    eq('Must-haves: 40; Experience: 52', $a['breakdown']);
+    eq(['Python=Yes', 'Kubernetes=No'], $a['skills']);
+    eq(['+32 470 12 34 92', 'Verified', 'anna-top@mail.example'], [$a['phone'], $a['phoneVerified'], $a['email']]);
+    eq(['Fluent', 'Native', 'No', 'Yes', 'No cloud certificate', 'Permanent'], [$a['french'], $a['english'], $a['inAtlas'], $a['cvOnFile'], $a['gaps'], $a['employmentType']]);
+    eq(['Named in the brief: include'], t_src_by($v, 'Nina Named')['flags']);
+    eq([], t_src_by($v, 'Anna Top')['flags'], 'a new person is never "moved up from Reserve"');
+    ok(!preg_grep('~^Moved up from Reserve~', $v['search']['log']), 'no moved-up noise in Notes');
+    ok(t_src_by($v, 'Jan Already')['known']);
+    $raw = t_chat_raw($s, $id, 'Anna Top');
+    eq([SourcingRules::emailKey('anna-top@mail.example')], $raw['emailKeys']);
+    // a later save with a better person re-ranks: the 5th moves to Reserve
+    $r = $s->addBulk($id, json_encode([t_chat_row('Zoe', 'Best', 97), ['name' => 'Anna Top', 'linkedin_url' => 'https://www.linkedin.com/in/anna-top', 'score' => 10]]));
+    eq('Saved – shortlisted (97/100)', $r['results'][0]['message']);
+    ok(str_starts_with($r['results'][1]['message'], 'Already in this search'), $r['results'][1]['message']);
+    eq('reserve', t_src_by($s->view($id), 'Eva Five')['status']);
+    // a rejected person makes room for the best reserve person
+    $s->reject($id, t_src_by($s->view($id), 'Zoe Best')['id']);
+    eq('shortlist', t_src_by($s->view($id), 'Eva Five')['status']);
+    ok((bool) preg_grep('~^Moved up from Reserve: Eva Five \(70/100\) – Zoe Best was rejected$~', $s->view($id)['search']['log']), 'a real move up is logged');
+    // input errors refuse the whole save
+    throws(fn () => $s->addBulk($id, '{"first_name":"x"}'), ValidationError::class, 'Paste a JSON array');
+    throws(fn () => $s->addBulk($id, json_encode(array_fill(0, 51, t_chat_row('A', 'B', 50)))), ValidationError::class, 'At most 50');
+    // phones and emails: in the search file only, never in the audit log; deleted with the search
+    $log = json_encode($GLOBALS['__events']);
+    ok(!str_contains($log, '470 12 34') && !str_contains($log, 'mail.example'), 'no contact data in the audit log');
+    $x = $s->excel($id);
+    ok(str_contains($x['bytes'], '+32 470 12 34 92') && str_contains($x['bytes'], 'Score breakdown'), 'Excel: the chat columns');
+    ok(str_contains($x['bytes'], 'NEVERHACK / Thales style brief'), 'Excel: the brief in Notes');
+    $s->deleteSearch($id, false);
+    throws(fn () => $s->view($id), \SignalDesk\NotFoundError::class, SourcingStore::GONE);
+});
+
+test('sourcing chat Ready for JP: shortlisted + phone Verified + employment type as the brief + mandatory French confirmed + within the distance limit', function () {
+    [$s] = t_src();
+    $id = $s->createChat(t_chat_text(), ['needed' => 10])['search']['id'];
+    $s->addBulk($id, json_encode([
+        t_chat_row('Anna', 'Ready', 90),
+        t_chat_row('Ben', 'Unverified', 89, ['phone_verified' => 'Unverified']),
+        t_chat_row('Carl', 'Freelance', 88, ['employment_type' => 'Freelance (own BV)', 'freelance_evidence' => 'Owner of Carl BV']),
+        t_chat_row('Dina', 'Nofrench', 87, ['french' => 'Unconfirmed', 'english' => 'Unconfirmed']),
+        t_chat_row('Eva', 'Far', 86, ['location' => 'Arlon, Belgium']),
+        t_chat_row('Fay', 'Abroad', 85, ['location' => 'Paris, France']),
+        t_chat_row('Gus', 'Noenglish', 84, ['english' => 'Unconfirmed']),                                  // English is not mandatory here
+        t_chat_row('Hal', 'Nophone', 83, ['phone' => '', 'phone_verified' => 'None']),
+    ]));
+    $v = $s->view($id);
+    eq(['Anna Ready', 'Gus Noenglish'], array_values(array_column(array_filter($v['candidates'], fn ($c) => $c['ready']), 'name')));
+    eq(2, $v['search']['ready']);
+    $why = fn (string $n) => implode('; ', t_src_by($v, $n)['notReady']);
+    eq('phone not verified', $why('Ben Unverified'));
+    eq('employment type Freelance (brief: Permanent)', $why('Carl Freelance'));
+    eq('Owner of Carl BV', t_src_by($v, 'Carl Freelance')['employmentEvidence']);
+    eq('French unconfirmed (mandatory)', $why('Dina Nofrench'));
+    ok(preg_match('~^\d+ km from the office \(limit 120 km\)$~', $why('Eva Far')) === 1, $why('Eva Far'));
+    eq('lives outside Belgium', $why('Fay Abroad'));
+    eq('phone not verified', $why('Hal Nophone'));
+    // freelance brief: the freelancer is the one that matches
+    $f = $s->createChat(t_chat_text(['Engagement' => 'Freelance']), ['needed' => 5])['search']['id'];
+    $s->addBulk($f, json_encode([t_chat_row('Carl', 'Freelance', 88, ['employment_type' => 'Freelance']), t_chat_row('Anna', 'Ready', 90)]));
+    eq(['Carl Freelance'], array_values(array_column(array_filter($s->view($f)['candidates'], fn ($c) => $c['ready']), 'name')));
+    // Excel: Ready for JP sheet first
+    ok(str_contains($s->excel($id)['bytes'], 'Not ready because'), 'Excel: what is missing');
+});
+
+test('sourcing chat approve → Atlas: the imported phone and email are used first; Prospeo only for what is missing', function () {
+    [$s, $atlas, $pros] = t_src(['SOURCING_WRITES' => 'on', 'ATLAS_WRITES' => 'on']);
+    $id = $s->createChat(t_chat_text(), ['needed' => 5])['search']['id'];
+    $s->addBulk($id, json_encode([t_chat_row('Anna', 'Top', 92), t_chat_row('Ben', 'Two', 88, ['email' => ''])]));
+    $v = $s->view($id);
+    $anna = t_src_by($v, 'Anna Top')['id'];
+    throws(fn () => $s->approve($id, $anna, false), AppError::class, 'The imported phone and email are used (no Prospeo credits).');
+    $r = $s->approve($id, $anna, true);
+    eq('Anna Top is in Atlas ✓', $r['message']);
+    eq(0, $pros->count('/enrich-person'), 'no Prospeo for Anna');
+    $create = $atlas->writes[0][2];
+    eq(['linkedin', 'email', 'phone'], array_column($create['identities'], 'type'));
+    eq(['https://www.linkedin.com/in/anna-top', 'anna-top@mail.example', '+32 470 12 34 92'], array_column($create['identities'], 'value'));
+    ok(str_contains($atlas->writes[2][2]['note'], 'Score: 92/100'), 'note has the chat score');
+    // Ben has a phone but no email: Prospeo looks up the email only, the imported phone is kept
+    $ben = t_src_by($v, 'Ben Two')['id'];
+    throws(fn () => $s->approve($id, $ben, false), AppError::class, 'Prospeo looks up the missing email');
+    $r = $s->approve($id, $ben, true);
+    eq(1, $pros->count('/enrich-person'));
+    $b = t_src_by($r, 'Ben Two');
+    eq('+32 470 12 34 88', $b['phone'], 'imported phone kept (Prospeo found another one)');
+    eq('candidate.x@example.test', $b['email']);
+    $log = json_encode($GLOBALS['__events']);
+    ok(!str_contains($log, '470 12 34') && !str_contains($log, '@mail.example') && !str_contains($log, 'candidate.x@'), 'no contact data in the audit log');
+});

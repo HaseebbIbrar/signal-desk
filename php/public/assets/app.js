@@ -695,7 +695,7 @@
           h("td", { class: "sd-left", text: status }),
           h("td", { text: fmt(c.shortlist) }), h("td", { text: fmt(c.reserve || 0) }), h("td", { text: fmt((c.excluded || 0) + (c.held || 0) + (c.rejected || 0)) }), h("td", { text: fmt(c.approved) }),
           h("td", { class: "sd-left" }, s.file && s.file.url ? h("a", { href: safeHref(s.file.url), target: "_blank", rel: "noopener", text: "Excel (SharePoint)" })
-            : s.status === "done" || s.status === "linkedin" ? h("a", { href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }) : null),
+            : s.status === "done" || s.status === "linkedin" || s.status === "claude" ? h("a", { href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }) : null),
           h("td", null, h("button", { type: "button", class: "sd-btn sd-btn-sm sd-btn-icon", title: "Delete search", "aria-label": "Delete search " + (s.title || "(untitled)") + (s.company ? " – " + s.company : "") + " (" + String(s.createdAt || "").slice(0, 10) + ")",
             text: "×", onclick: function () {
               sDeleteSearch(s).then(function (r) { if (r) { sessionStorage.setItem("sd-s-deleted", r.message); sourcingSearchesPage(); } });
@@ -708,8 +708,58 @@
     }, function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
   }
 
-  // ---- New search: job URL (or pasted text) -> brief
+  // ---- New search: one paste box. Claude reads the brief once; the Claude chat "Candidates filtering and scoring" does the research.
   function sourcingNewPage() {
+    var params = new URLSearchParams(window.location.search);
+    if (params.get("mode") === "auto") { sourcingAutoPage(); return; }
+    clear(app);
+    var root = h("div", { class: "sd-o sd-o-stack" });
+    app.appendChild(root);
+    var text = h("textarea", { class: "sd-k-textarea sd-s-brief", id: "brief-text", name: "brief", rows: "18", maxlength: "50000", spellcheck: "false", "aria-describedby": "brief-count" });
+    var count = h("p", { class: "sd-o-small sd-muted", id: "brief-count", text: "0 / 50,000 characters" });
+    text.addEventListener("input", function () { count.textContent = text.value.length.toLocaleString("en-GB") + " / 50,000 characters"; });
+    var project = h("select", { class: "sd-k-select", id: "brief-project", name: "projectId" }, h("option", { value: "", text: "Match automatically (company + title)" }));
+    var needed = sInput("needed", "", { id: "brief-needed", type: "number", min: "5", max: "200", step: "1", placeholder: "from the brief (default 50)" });
+    var contract = h("select", { class: "sd-k-select", id: "brief-contract", name: "contract" }, [["", "From the brief"], ["permanent", "Permanent"], ["freelance", "Freelance"]].map(function (o) { return h("option", { value: o[0], text: o[1] }); }));
+    var more = h("details", { class: "sd-s-more", id: "brief-more" }, h("summary", { class: "sd-o-small", text: "More options (filled in automatically)" }),
+      h("div", { class: "sd-s-grid" }, sField("Atlas job", project), sField("Candidates needed", needed, "5 to 200; empty = the number in the brief, else 50."), sField("Permanent / Freelance", contract)));
+    var loaded = false;
+    more.addEventListener("toggle", function () {
+      if (!more.open || loaded) return;
+      loaded = true;
+      api("/api/sourcing/projects").then(function (d) {
+        (d.projects || []).forEach(function (p) { project.appendChild(h("option", { value: p.id, text: p.name + (p.company ? " · " + p.company : "") })); });
+      }, function () { /* no Atlas list: matched automatically, or chosen later on the search page */ });
+    });
+    var msg = h("div", { class: "sd-o-stack-s", id: "brief-result", role: "status", "aria-live": "polite" });
+    var go = h("button", { type: "button", class: "sd-btn sd-btn-on", id: "brief-send", text: "Send to Claude" });
+    root.appendChild(sHead("New search", "Paste the job brief in any format. Claude reads it once (title, client, location, target, must-haves, weights); the Claude chat \"Candidates filtering and scoring\" does the research and writes the candidates back here."));
+    root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
+      h("label", { for: "brief-text", class: "sd-o-label", text: "Paste the job brief" }), text, count, more,
+      h("div", { class: "sd-o-wrap" }, go), msg,
+      h("p", { class: "sd-o-small" }, h("a", { href: "/sourcing/new?mode=auto", id: "brief-auto", text: "Quick automatic search (Atlas + Prospeo)" }))));
+    function say(kind, t) { clear(msg); if (t) msg.appendChild(sBanner(kind, t)); }
+    go.addEventListener("click", function () {
+      var body = { text: text.value };
+      if (text.value.trim().length < 30) { say("error", "Paste the job brief (the whole text)."); text.focus(); return; }
+      if (needed.value.trim() !== "") {
+        var n = Number(needed.value);
+        if (!(n >= 5 && n <= 200 && Math.floor(n) === n)) { say("error", "Candidates needed: a whole number from 5 to 200 (or leave it empty)."); more.open = true; needed.focus(); return; }
+        body.needed = n;
+      }
+      if (contract.value) body.contract = contract.value;
+      if (project.value) body.projectId = project.value;
+      go.disabled = true;
+      say("", "");
+      msg.appendChild(h("p", { class: "sd-o-loading" }, h("span", { class: "sd-spinner" }), "Claude is reading the brief…"));
+      api("/api/sourcing/chat", { method: "POST", body: body }).then(function (v) {
+        window.location.href = "/sourcing/search?id=" + encodeURIComponent(v.search.id);
+      }, function (e) { say("error", e.message); go.disabled = false; });
+    });
+  }
+
+  // ---- Quick automatic search (Atlas + Prospeo): job URL (or pasted text) -> brief
+  function sourcingAutoPage() {
     var params = new URLSearchParams(window.location.search);
     clear(app);
     var root = h("div", { class: "sd-o sd-o-stack" });
@@ -721,7 +771,8 @@
     pasteBox.classList.add("sd-hidden");
     var msg = h("div", { class: "sd-o-stack-s" });
     var go = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Read the ad" });
-    root.appendChild(sHead("New search", "Paste the job ad link. Claude reads it and proposes a brief you can edit before anything is searched."));
+    root.appendChild(sHead("Quick automatic search", "Atlas + Prospeo. Paste the job ad link. Claude reads it and proposes a brief you can edit before anything is searched.",
+      h("a", { class: "sd-btn-link", href: "/sourcing/new", text: "Paste a brief instead" })));
     root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" }, sField("Job URL", url), pasteBox,
       sField("Candidates needed", needed, "5 to 200. Atlas, Prospeo and LinkedIn work towards this number; the top ones are the shortlist, the rest go to Reserve."),
       h("div", { class: "sd-o-wrap" }, go), msg));
@@ -758,7 +809,7 @@
     var root = h("div", { class: "sd-o sd-o-stack" });
     app.appendChild(root);
     function load() {
-      return api("/api/sourcing/search?id=" + encodeURIComponent(id)).then(function (v) { st.v = v; render(); if (v.search.status === "running") poll(); else if (v.search.status === "linkedin") watch(); },
+      return api("/api/sourcing/search?id=" + encodeURIComponent(id)).then(function (v) { st.v = v; render(); if (v.search.status === "running") poll(); else if (v.search.status === "linkedin" || v.search.status === "claude") watch(); },
         function (e) { clear(root); root.appendChild(sBanner("error", e.message)); });
     }
     function poll() { // the search runs one step per request while this page is open (and on the server's cron)
@@ -774,7 +825,8 @@
     function watch() { // waiting for LinkedIn research: refresh every minute while the page is open
       if (st.watching) return;
       st.watching = true;
-      setTimeout(function () { st.watching = false; if (!document.hidden && st.v && st.v.search.status === "linkedin") { st.msg = null; load(); } else if (st.v && st.v.search.status === "linkedin") watch(); }, 60000);
+      var waits = function () { return st.v && (st.v.search.status === "linkedin" || st.v.search.status === "claude"); };
+      setTimeout(function () { st.watching = false; if (!document.hidden && waits()) { st.msg = null; load(); } else if (waits()) watch(); }, 60000);
     }
     function act(path, body, okMsg) {
       return api(path, { method: "POST", body: Object.assign({ id: id }, body) }).then(function (v) {
@@ -798,6 +850,7 @@
       if (liBanner) root.appendChild(sBanner("ok", liBanner));
       if (st.msg && !(liBanner && /^LinkedIn research/.test(st.msg[1]))) root.appendChild(sBanner(st.msg[0], st.msg[1]));
       if (s.error) root.appendChild(sBanner("error", "Stopped: " + s.error));
+      if (s.source === "claude") { renderChat(v); return; }
       if (s.status === "draft") { renderBrief(s); return; }
       if (s.status === "running") {
         root.appendChild(h("div", { class: "sd-card sd-o-pad sd-o-stack-s" },
@@ -958,6 +1011,116 @@
             h("td", { class: "sd-left" }, actions));
         })))));
     }
+    // Claude chat search: the chat's own scores and columns; "Ready for JP" = shortlisted + phone verified + employment type,
+    // mandatory French / English and location as the brief asks.
+    function projectPicker(s) {
+      var box = h("div", { class: "sd-o-wrap", id: "search-project" });
+      var sel = h("select", { class: "sd-k-select", id: "search-project-select", "aria-label": "Atlas job" }, h("option", { value: "", text: "— choose the Atlas job —" }));
+      var btn = h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "Link", disabled: true, onclick: function () {
+        btn.disabled = true; act("/api/sourcing/save", { projectId: sel.value }, "Atlas job linked.").catch(function () {});
+      } });
+      sel.addEventListener("change", function () { btn.disabled = !sel.value; });
+      var loadList = function () {
+        api("/api/sourcing/projects").then(function (d) {
+          (d.projects || []).forEach(function (p) { sel.appendChild(h("option", { value: p.id, text: p.name + (p.company ? " · " + p.company : ""), selected: s.project && s.project.id === p.id })); });
+        }, function (e) { box.appendChild(h("span", { class: "sd-o-small sd-s-err", text: e.message })); });
+      };
+      if (s.project) {
+        box.appendChild(h("span", { class: "sd-o-text", text: "Atlas job: " + s.project.name + (s.project.company ? " · " + s.project.company : "") }));
+        var change = h("button", { type: "button", class: "sd-btn sd-btn-sm", text: "Change", onclick: function () { change.remove(); box.appendChild(sel); box.appendChild(btn); loadList(); } });
+        box.appendChild(change);
+      } else {
+        box.appendChild(h("span", { class: "sd-o-text sd-o-strong", id: "search-project-none", text: "Atlas job: not linked – choose" }));
+        box.appendChild(sel); box.appendChild(btn); loadList();
+      }
+      return box;
+    }
+    function renderChat(v) {
+      var s = v.search, n = s.counts;
+      var lists = { ready: [], shortlist: [], reserve: [], excluded: [] };
+      v.candidates.forEach(function (c) {
+        if (c.ready) lists.ready.push(c);
+        (c.status === "shortlist" || c.status === "approved" ? lists.shortlist : c.status === "reserve" ? lists.reserve : lists.excluded).push(c);
+      });
+      root.appendChild(h("p", { class: "sd-o-text sd-o-strong", id: "search-label", text: s.label }));
+      root.appendChild(h("p", { class: "sd-o-small sd-muted", text: "Source: Claude chat \"Candidates filtering and scoring\" · " + (s.contract === "freelance" ? "Freelance" : "Permanent") + " · " + s.needed + " needed · location within " + s.distanceKm + " km of " + (s.brief.officeCity || "the office (unknown)") }));
+      root.appendChild(projectPicker(s));
+      root.appendChild(h("div", { class: "sd-o-tiles" }, [["Found", Math.min(s.progress.found, s.needed) + " of " + s.needed], ["Ready for JP", lists.ready.length], ["Shortlisted", n.shortlist], ["Reserve", n.reserve],
+        ["Approved → Atlas", n.approved], ["Excluded", n.excluded], ["Rejected", n.rejected]].map(function (t) {
+        return h("div", { class: "sd-card sd-o-tile sd-c-accent" }, h("span", { class: "sd-o-tile-label sd-muted", text: t[0] }), h("span", { class: "sd-o-tile-value", text: typeof t[1] === "number" ? fmt(t[1]) : t[1] }));
+      })));
+      if (s.status === "claude" && !v.candidates.length) root.appendChild(sBanner("", s.chat && s.chat.state === "running"
+        ? "Claude is researching this search. The candidates appear here when the chat saves them."
+        : "Waiting for Claude: the chat \"Candidates filtering and scoring\" picks this brief up on the LinkedIn research page."));
+      var file = s.file || {};
+      root.appendChild(h("div", { class: "sd-o-wrap" },
+        file.url ? h("a", { class: "sd-btn-link", href: safeHref(file.url), target: "_blank", rel: "noopener", text: "Excel in SharePoint" }) : null,
+        h("a", { class: "sd-btn-link", href: "/api/sourcing/file?id=" + encodeURIComponent(s.id), text: "Download Excel" }),
+        h("button", { type: "button", class: "sd-btn", text: "Save Excel again", onclick: function () { act("/api/sourcing/publish", {}).then(load, function () {}); } })));
+      if (file.error) root.appendChild(sBanner(file.permission ? "warn" : "error", "Excel not saved to SharePoint: " + file.error + (file.permission ? "\n" + file.permission : "")));
+      root.appendChild(h("div", { class: "sd-o-wrap", role: "tablist" }, [["ready", "Ready for JP (" + lists.ready.length + ")"], ["shortlist", "All shortlisted (" + lists.shortlist.length + ")"], ["reserve", "Reserve (" + lists.reserve.length + ")"],
+        ["excluded", "Excluded (" + lists.excluded.length + ")"], ["notes", "Notes & brief"]].map(function (t) {
+        return h("button", { type: "button", role: "tab", "aria-selected": st.tab === t[0] ? "true" : "false", class: "sd-btn" + (st.tab === t[0] ? " sd-btn-on" : ""), text: t[1], onclick: function () { st.tab = t[0]; render(); } });
+      })));
+      if (st.tab === "notes") { root.appendChild(chatNotes(s)); return; }
+      if (st.tab === "excluded") {
+        root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table" },
+          h("thead", null, h("tr", null, ["Score", "Name", "Title", "Company", "LinkedIn", "Reason"].map(function (t) { return h("th", { class: t === "Score" ? null : "sd-left", text: t }); }))),
+          h("tbody", null, lists.excluded.map(function (c) {
+            return h("tr", null, h("td", { text: c.score === null ? "—" : String(c.score) }), h("td", { class: "sd-left", text: c.name }), h("td", { class: "sd-left", text: c.title }), h("td", { class: "sd-left", text: c.company }),
+              h("td", { class: "sd-left" }, c.linkedin ? h("a", { href: safeHref(c.linkedin), target: "_blank", rel: "noopener", text: "Profile" }) : null),
+              h("td", { class: "sd-left", text: c.why || c.status }));
+          })))));
+        return;
+      }
+      var rows = st.tab === "reserve" ? lists.reserve : st.tab === "ready" ? lists.ready : lists.shortlist;
+      if (st.tab === "ready") root.appendChild(h("p", { class: "sd-o-small sd-muted", id: "ready-help", text: "Shortlisted, phone verified, employment type as the brief (" + (s.contract === "freelance" ? "Freelance" : "Permanent") + ")"
+        + (s.mandatoryLangs && s.mandatoryLangs.length ? ", " + s.mandatoryLangs.map(function (l) { return l.charAt(0).toUpperCase() + l.slice(1); }).join(" / ") + " confirmed (mandatory)" : "")
+        + ", within " + s.distanceKm + " km." + (lists.ready.length ? "" : " Nobody yet: see All shortlisted for what is missing.") }));
+      if (st.tab === "reserve") root.appendChild(h("p", { class: "sd-o-small sd-muted", text: "Ranked below the top " + s.needed + " by the chat's score. When someone on the shortlist is rejected, the best reserve person moves up." }));
+      var head = ["Score", "Name", "Title", "Company", "Location", "Employment type", "Phone", "Email", "French", "English", "Skills", "In Atlas", "CV on file", "Gaps", "LinkedIn", ""];
+      var yn = function (x) { return x || "—"; };
+      root.appendChild(h("div", { class: "sd-card sd-o-scroll" }, h("table", { class: "sd-o-table sd-o-table-wide sd-s-results", id: "chat-results" },
+        h("thead", null, h("tr", null, head.map(function (t, i) { return h("th", { class: i === 0 ? null : "sd-left", text: t }); }))),
+        h("tbody", null, rows.map(function (c) {
+          var p = c.push || {};
+          var actions = c.status === "approved" ? h("span", { class: "sd-o-strong", text: "In Atlas ✓" })
+            : h("div", { class: "sd-o-stack-xs" },
+              c.status === "shortlist" ? h("button", { type: "button", class: "sd-btn sd-btn-sm sd-btn-on", disabled: !!st.busy[c.id] || !s.project, title: s.project ? null : "Link the Atlas job first", text: st.busy[c.id] ? "Working…" : "Approve → Atlas", onclick: function () { approve(c); } }) : null,
+              h("button", { type: "button", class: "sd-btn sd-btn-sm", disabled: !!st.busy[c.id], text: "Reject", onclick: function () { act("/api/sourcing/reject", { candidate: c.id }).catch(function () {}); } }),
+              p.state === "error" ? h("span", { class: "sd-o-small sd-s-err", text: p.error }) : null);
+          var missing = c.status === "shortlist" && c.notReady && c.notReady.length ? "Not ready: " + c.notReady.join("; ") : "";
+          return h("tr", { "data-candidate": c.id },
+            h("td", { class: "sd-o-num-strong sd-s-score", text: c.score === null ? "—" : String(c.score), title: c.breakdown || "", tabindex: c.breakdown ? "0" : null, "aria-label": c.breakdown ? "Score " + c.score + ": " + c.breakdown : null }),
+            h("td", { class: "sd-left" }, h("div", { class: "sd-o-stack-xxs" }, h("span", { class: "sd-o-strong", text: c.name }),
+              c.notes ? h("span", { class: "sd-o-small sd-muted", text: c.notes }) : null, missing ? h("span", { class: "sd-o-small sd-s-err", text: missing }) : null,
+              (c.flags || []).length ? h("span", { class: "sd-o-small", text: c.flags.join(" · ") }) : null)),
+            h("td", { class: "sd-left", text: c.title }), h("td", { class: "sd-left", text: c.company }),
+            h("td", { class: "sd-left", text: (c.location || "Unknown") + (c.distanceKm === null ? "" : " (" + c.distanceKm + " km)") }),
+            h("td", { class: "sd-left" }, h("div", { class: "sd-o-stack-xxs" }, h("span", { text: c.employmentType }), c.employmentEvidence ? h("span", { class: "sd-o-small sd-muted", text: c.employmentEvidence }) : null)),
+            h("td", { class: "sd-left" }, h("div", { class: "sd-o-stack-xxs" }, h("span", { text: c.phone || "—" }), h("span", { class: "sd-o-small " + (c.phoneVerified === "Verified" ? "sd-s-ok" : "sd-muted"), text: c.phoneVerified }))),
+            h("td", { class: "sd-left", text: c.email || "—" }),
+            h("td", { class: "sd-left", text: c.french || "—" }), h("td", { class: "sd-left", text: c.english || "—" }),
+            h("td", { class: "sd-left" }, h("ul", { class: "sd-s-flags" }, (c.skills || []).map(function (x) { return h("li", { text: x }); }))),
+            h("td", { class: "sd-left", text: yn(c.inAtlas) }), h("td", { class: "sd-left", text: yn(c.cvOnFile) }), h("td", { class: "sd-left", text: c.gaps || "" }),
+            h("td", { class: "sd-left" }, c.linkedin ? h("a", { href: safeHref(c.linkedin), target: "_blank", rel: "noopener", text: "Profile" }) : null),
+            h("td", { class: "sd-left" }, actions));
+        })))));
+    }
+    function chatNotes(s) {
+      var b = s.brief;
+      var rows = [["Status", s.label], ["Candidates needed", String(s.needed)], ["Found", s.progress.text], ["Atlas job", s.project ? s.project.name + " · " + s.project.company : "not linked"],
+        ["Engagement", s.contract === "freelance" ? "Freelance" : "Permanent"], ["Location", [b.officeAddress, b.officeCity].filter(Boolean).join(", ") + " · within " + s.distanceKm + " km"],
+        ["Must-haves", b.mustHaves.map(function (m) { return m.text; }).join("\n")], ["Nice-to-haves", b.niceToHaves.join("\n")], ["Languages", b.languages.join(", ")], ["Seniority", b.seniority],
+        ["Scoring weights", (b.weights || []).map(function (w) { return w.criterion + ": " + w.weight; }).join("\n")],
+        ["Named to include", (b.include || []).map(function (p) { return [p.name, p.linkedin, p.note].filter(Boolean).join(" · "); }).join("\n")],
+        ["Named to exclude", (b.exclude || []).map(function (p) { return [p.name, p.linkedin, p.note].filter(Boolean).join(" · "); }).join("\n")],
+        ["Already known (excluded)", s.known.excluded + " (earlier searches " + s.known.earlier + ", in the Atlas job " + s.known.atlas + ")"],
+        ["Progress log", s.log.join("\n")]];
+      return h("div", { class: "sd-card sd-o-pad sd-o-stack-s" }, h("dl", { class: "sd-k-dl" }, rows.filter(function (r) { return String(r[1] || "").trim(); }).map(function (r) {
+        return h("div", { class: "sd-s-note" }, h("dt", { class: "sd-o-label", text: r[0] }), h("dd", { class: "sd-o-text sd-s-pre", text: r[1] }));
+      })), h("h3", { class: "sd-o-strong", text: "Brief (as pasted)" }), h("pre", { class: "sd-s-format sd-s-brieftext", id: "search-brief", text: s.briefText || "" }));
+    }
     function approve(c) {
       st.busy[c.id] = true; render();
       // first call without confirm: the server answers what will happen (credits, Atlas job)
@@ -1023,8 +1186,15 @@
     }
     function render(d) {
       clear(root);
-      root.appendChild(sHead("LinkedIn research", "Searches waiting for LinkedIn research. First verify the shortlisted people, then add new people until the target is reached. Phones are never revealed here."));
+      root.appendChild(sHead("LinkedIn research", "Searches waiting for Claude (pasted briefs), then searches waiting for LinkedIn research. Phones are never revealed by this page."));
       if (flash) { root.appendChild(h("div", { id: "research-message", role: "status" }, sBanner("ok", flash))); flash = null; }
+      var cl = d.claude || [];
+      var claudeSec = h("section", { class: "sd-o-stack-s", id: "claude-queue", "aria-labelledby": "claude-queue-h" },
+        h("h2", { class: "sd-o-h2", id: "claude-queue-h", text: "Waiting for Claude (" + cl.length + ")" }));
+      if (!cl.length) claudeSec.appendChild(h("p", { class: "sd-o-text sd-muted", id: "claude-empty", text: "No pasted brief is waiting for Claude." }));
+      cl.forEach(function (s) { claudeSec.appendChild(chatCard(s)); });
+      root.appendChild(claudeSec);
+      root.appendChild(h("h2", { class: "sd-o-h2", id: "linkedin-queue-h", text: "Waiting for LinkedIn research (" + d.searches.length + ")" }));
       root.appendChild(budgetCard(d.budget));
       if (d.run) root.appendChild(h("p", { class: "sd-o-small sd-muted", id: "research-run", text: "A LinkedIn run is in progress for search " + d.run.search + "." }));
       if (!d.searches.length) { root.appendChild(h("p", { class: "sd-o-text sd-muted", id: "research-empty", text: "No search is waiting for LinkedIn research." })); return; }
@@ -1067,8 +1237,57 @@
       card.appendChild(h("details", null, h("summary", { class: "sd-o-strong", text: "Already known (" + s.known.length + "): skip these people" }), known));
       return card;
     }
+    // One pasted brief for the Claude chat "Candidates filtering and scoring": the full brief, target, Atlas job, who to skip,
+    // and the Bulk add box for its results (ids are stable: claude-<search id>-…).
+    function chatCard(s) {
+      var fid = "claude-" + s.id;
+      var result = h("div", { id: fid + "-result", role: "status", "aria-live": "polite" });
+      function fail(btn) { return function (err) { clear(result); result.appendChild(sBanner("error", err.message)); if (btn) btn.disabled = false; }; }
+      var startBtn = h("button", { type: "button", class: "sd-btn", id: fid + "-start", text: "Start research", disabled: s.state.state === "running",
+        "aria-label": "Start research – " + s.title + " (search " + s.id + ")", onclick: function () {
+          startBtn.disabled = true;
+          api("/api/sourcing/research/start", { method: "POST", body: { id: s.id } }).then(render, fail(startBtn));
+        } });
+      var done = h("button", { type: "button", class: "sd-btn", id: fid + "-done", text: "Research done", "aria-label": "Research done – " + s.title + " (search " + s.id + ")", onclick: function () {
+        done.disabled = true;
+        api("/api/sourcing/research/done", { method: "POST", body: { id: s.id } }).then(function () { flash = "Research done: " + s.title + " (search " + s.id + ")."; load(); }, fail(done));
+      } });
+      var known = h("ul", { class: "sd-s-known", id: fid + "-known" }, s.known.map(function (k) { return h("li", { text: k.name + " · " + (k.linkedin || "no LinkedIn") + " · " + k.reason }); }));
+      return h("section", { class: "sd-card sd-o-pad sd-o-stack-s", id: fid, "aria-labelledby": fid + "-h", "data-search": s.id },
+        h("div", { class: "sd-o-between" }, h("h3", { class: "sd-o-h2", id: fid + "-h", text: (s.title || "(no title)") + (s.company ? " · " + s.company : "") }), h("div", { class: "sd-o-wrap" }, startBtn, done)),
+        h("ul", { class: "sd-s-rules", id: fid + "-facts" }, [["Search id", s.id], ["Target", s.needed + " candidates"], ["Atlas job", s.project ? s.project.name + " · " + s.project.company : "not linked"],
+          ["Engagement", s.contract === "freelance" ? "Freelance" : "Permanent"], ["Location", (s.office || "unknown") + " · within " + s.distanceKm + " km"], ["Status", s.label],
+          ["Created", sDate(s.createdAt) + " by " + s.createdBy]].map(function (r) { return h("li", { text: r[0] + ": " + r[1] }); })),
+        result,
+        h("h4", { class: "sd-o-strong", text: "Brief (full text)" }), h("pre", { class: "sd-s-format sd-s-brieftext", id: fid + "-brief", text: s.briefText }),
+        h("details", { open: true }, h("summary", { class: "sd-o-strong", text: "Already known (" + s.known.length + "): skip these people" + (s.knownBuilt ? "" : (s.project ? "" : " – link the Atlas job to include the people in it")) }), known),
+        bulkBox(s, "chat", { used: false }));
+    }
     // Bulk verify / Bulk add: one JSON array per save; the format and a filled example are shown above the box (the task reads them there)
     function bulkFormat(s, kind) {
+      if (kind === "chat") {
+        return ["Paste a JSON array, one object per person (at most 50 per save). Fields:",
+          "  first_name, last_name     (or name) required",
+          "  linkedin_url              https://www.linkedin.com/in/…",
+          "  current_title, current_company, location (\"Gent, Belgium\")",
+          "  employment_type           \"Permanent\" | \"Freelance\" | \"Unclear\";  freelance_evidence  (why)",
+          "  phone, phone_verified     \"Verified\" | \"Unverified\" | \"None\";  email",
+          "  french, english           e.g. \"Native\", \"Fluent\", \"Basic\", \"Unconfirmed\"",
+          "  score                     0-100 (required unless excluded);  score_breakdown  object or text",
+          "  skills                    object {\"Python\": \"Yes\"} or \"Python=Yes;Airflow=No\"",
+          "  in_atlas, cv_on_file      true | false",
+          "  gaps, notes",
+          "  excluded, reason          \"excluded\": true + \"reason\" for people you rejected (they go to the Excluded tab)",
+          "Your score is kept: ranked by score, the top " + s.needed + " are the shortlist, the rest Reserve. People already known (list above) are excluded",
+          "with the reason; people already in this search are refused per row.",
+          "Example:",
+          JSON.stringify([{ first_name: "Example", last_name: "Person", linkedin_url: "https://www.linkedin.com/in/example-person", current_title: s.title || "Security Engineer",
+            current_company: "Example NV", location: "Gent, Belgium", employment_type: s.contract === "freelance" ? "Freelance" : "Permanent", freelance_evidence: "",
+            phone: "+32 470 00 00 00", phone_verified: "Verified", email: "example.person@example.com", french: "Fluent", english: "Fluent", score: 86,
+            score_breakdown: { "Must-haves": 40, Experience: 25, Languages: 15, Location: 6 }, skills: { Python: "Yes", Kubernetes: "No" }, in_atlas: false, cv_on_file: false,
+            gaps: "No cloud certification", notes: "Security Engineer at Example NV since 2021" },
+            { first_name: "Other", last_name: "Person", linkedin_url: "https://www.linkedin.com/in/other-person", current_company: "Other NV", excluded: true, reason: "Lives in Lille (France)" }], null, 2)].join("\n");
+      }
       var musts = (s.brief.mustHaves || []).map(function (m) { return m.text; });
       var mh = {};
       musts.forEach(function (m, i) { mh[m] = i === musts.length - 1 && musts.length > 1 ? "not_on_profile" : "confirmed"; });
@@ -1105,7 +1324,7 @@
     }
     function bulkBox(s, kind, budget) {
       var fid = "research-" + s.id + "-bulk-" + kind;
-      var title = kind === "verify" ? "Bulk verify (several shortlisted people in one go)" : "Bulk add (several new LinkedIn people in one go)";
+      var title = kind === "verify" ? "Bulk verify (several shortlisted people in one go)" : kind === "chat" ? "Bulk add – the chat's results (up to 50 per save)" : "Bulk add (several new LinkedIn people in one go)";
       var area = h("textarea", { class: "sd-k-textarea sd-s-bulk", name: "json", rows: "10", spellcheck: "false", "aria-describedby": fid + "-format" });
       var btn = h("button", { type: "button", class: "sd-btn sd-btn-on", id: fid + "-save", text: "Save all", disabled: !!budget.used,
         "aria-label": "Save all – " + (kind === "verify" ? "Bulk verify" : "Bulk add") + " – " + s.title + " (search " + s.id + ")" });
