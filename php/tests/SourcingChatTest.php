@@ -33,8 +33,7 @@ function t_chat_row(string $first, string $last, int $score, array $over = []): 
 
 function t_chat_raw(Sourcing $s, string $id, string $name): array
 {
-    foreach ((new \ReflectionProperty($s, 'store'))->getValue($s)->get($id)['candidates'] as $c) if ($c['name'] === $name) return $c;
-    fail("no candidate $name");
+    return t_src_raw($s, $id, $name);
 }
 
 test('sourcing chat brief: one paste, Claude reads it once (title, client, location, engagement, target, must-haves, weights, include / exclude); Atlas job matched; nothing runs', function () {
@@ -186,9 +185,11 @@ test('sourcing chat Bulk add: the full results keep the chat\'s score (no re-sco
     $a = t_src_by($v, 'Anna Top');
     eq(92, $a['score']);
     eq('Must-haves: 40; Experience: 52', $a['breakdown']);
-    eq(['Python=Yes', 'Kubernetes=No'], $a['skills']);
-    eq(['+32 470 12 34 92', 'Verified', 'anna-top@mail.example'], [$a['phone'], $a['phoneVerified'], $a['email']]);
-    eq(['Fluent', 'Native', 'No', 'Yes', 'No cloud certificate', 'Permanent'], [$a['french'], $a['english'], $a['inAtlas'], $a['cvOnFile'], $a['gaps'], $a['employmentType']]);
+    $raw = t_chat_raw($s, $id, 'Anna Top');
+    eq(['Python=Yes', 'Kubernetes=No'], $raw['skills']);
+    eq(['+32 470 12 34 92', 'anna-top@mail.example', 'No cloud certificate'], [$raw['phone'], $raw['email'], $raw['chat']['gaps']]);
+    eq(['Verified', 'Fluent', 'Native', false, true, 'Permanent'], [$a['phoneVerified'], $a['french'], $a['english'], $a['inAtlas'], $a['cvOnFile'], $a['employmentType']]);
+    eq('French (fluent), English (native)', $a['languages']);
     eq(['Named in the brief: include'], t_src_by($v, 'Nina Named')['flags']);
     eq([], t_src_by($v, 'Anna Top')['flags'], 'a new person is never "moved up from Reserve"');
     ok(!preg_grep('~^Moved up from Reserve~', $v['search']['log']), 'no moved-up noise in Notes');
@@ -269,9 +270,10 @@ test('sourcing chat approve → Atlas: the imported phone and email are used fir
     throws(fn () => $s->approve($id, $ben, false), AppError::class, 'Prospeo looks up the missing email');
     $r = $s->approve($id, $ben, true);
     eq(1, $pros->count('/enrich-person'));
-    $b = t_src_by($r, 'Ben Two');
+    $b = t_chat_raw($s, $id, 'Ben Two');
     eq('+32 470 12 34 88', $b['phone'], 'imported phone kept (Prospeo found another one)');
     eq('candidate.x@example.test', $b['email']);
+    eq(true, t_src_by($r, 'Ben Two')['inAtlas'], 'In Atlas badge once approved');
     $log = json_encode($GLOBALS['__events']);
     ok(!str_contains($log, '470 12 34') && !str_contains($log, '@mail.example') && !str_contains($log, 'candidate.x@'), 'no contact data in the audit log');
 });
@@ -299,4 +301,67 @@ test('sourcing Atlas jobs: cached 2 minutes; "↻ Refresh Atlas jobs" (fresh) re
     for ($i = 0; $i < 60; $i++) $lim->hit('jp', 'projects');
     throws(fn () => $lim->hit('jp', 'projects'), AppError::class, 'Atlas job refreshes');
     $lim->hit('other', 'projects');
+});
+
+test('sourcing candidate table: Languages = one short list of the languages the person has ("Unknown" / "Unconfirmed" left out, "–" if none)', function () {
+    $l = fn (array $c) => Sourcing::languageSummary($c);
+    eq('French (native), English (professional), Dutch (likely)', $l(['french' => 'Native', 'english' => 'Professional', 'dutch' => 'Likely (lives in Flanders, confirm)']));
+    eq('Dutch (listed)', $l(['french' => 'Unconfirmed', 'english' => 'Unknown', 'dutch' => 'Listed on profile']));
+    eq('Dutch (likely)', $l(['dutch' => 'Likely (profile in Dutch)', 'french' => 'Not confirmed', 'english' => 'None']));
+    eq('French (native), English', $l(['french' => 'Native (mother tongue)', 'english' => 'Yes', 'dutch' => 'No']));
+    eq('English (professional working…)', $l(['english' => 'Professional working proficiency']));
+    eq('French (native)', $l(['french' => 'Native', 'english' => 'N/A', 'dutch' => '–']));
+    eq('–', $l(['french' => 'Unknown', 'english' => 'unconfirmed', 'dutch' => null]));
+    eq('–', $l([]));
+});
+
+test('sourcing candidate table: phone, email, skills and gaps are not sent to the page (both kinds of search) but stay in the Excel file; In Atlas / CV on file as badges', function () {
+    // Claude chat search
+    [$s] = t_src();
+    $id = $s->createChat(t_chat_text(), ['needed' => 5])['search']['id'];
+    $s->addBulk($id, json_encode([t_chat_row('Anna', 'Top', 92, ['in_atlas' => true, 'cv_on_file' => 'yes', 'skills' => 'SIEM=Yes;Splunk=No', 'gaps' => 'No CISSP yet'])]));
+    $v = $s->view($id);
+    $a = t_src_by($v, 'Anna Top');
+    foreach (['phone', 'email', 'skills', 'gaps'] as $k) ok(!array_key_exists($k, $a), "chat: no $k on the page");
+    $page = json_encode($v, JSON_UNESCAPED_UNICODE);
+    foreach (['+32 470 12 34 92', 'anna-top@mail.example', 'SIEM=Yes', 'No CISSP yet'] as $x) ok(!str_contains($page, $x), "chat: '$x' not in the page data");
+    eq([true, true], [$a['inAtlas'], $a['cvOnFile']]);
+    eq('French (fluent), English (native)', $a['languages']);
+    eq('Must-haves: 40; Experience: 52', $a['breakdown'], 'score breakdown kept for the hover');
+    $x = $s->excel($id)['bytes'];
+    foreach (['+32 470 12 34 92', 'anna-top@mail.example', 'SIEM=Yes', 'No CISSP yet', 'Fluent', 'Native', 'Gaps', 'Skills', 'Phone', 'Email', 'French', 'English'] as $want) {
+        ok(str_contains($x, $want), "chat Excel keeps '$want'");
+    }
+    // automatic search
+    [$s2] = t_src();
+    $id2 = t_src_run($s2);
+    $v2 = $s2->view($id2);
+    $alice = t_src_by($v2, 'Alice Janssens');
+    foreach (['phone', 'email', 'skills', 'gaps'] as $k) ok(!array_key_exists($k, $alice), "auto: no $k on the page");
+    ok(is_string($alice['languages']) && $alice['languages'] !== '', 'auto: languages summary');
+    ok(is_bool($alice['inAtlas']) && is_bool($alice['cvOnFile']), 'auto: badges');
+    foreach ($v2['candidates'] as $c) {
+        $raw = t_src_raw($s2, $id2, $c['name']);
+        eq(($raw['atlasId'] ?? '') !== '' || $raw['status'] === 'approved', $c['inAtlas'], "auto: In Atlas badge for {$c['name']}");
+    }
+    [$s3] = t_src(['SOURCING_WRITES' => 'on', 'ATLAS_WRITES' => 'on']);
+    $id3 = t_src_run($s3);
+    $r3 = $s3->approve($id3, t_src_by($s3->view($id3), 'Alice Janssens')['id'], true);
+    eq(true, t_src_by($r3, 'Alice Janssens')['inAtlas'], 'auto: approved = In Atlas badge');
+    ok(!array_key_exists('phone', t_src_by($r3, 'Alice Janssens')), 'auto: the revealed phone is in Atlas and the Excel, not on the page');
+    $x2 = $s2->excel($id2)['bytes'];
+    ok(str_contains($x2, 'Skills for this job') && str_contains($x2, 'Airflow') && str_contains($x2, 'Dutch'), 'auto Excel keeps skills and Dutch');
+});
+
+test('sourcing candidate table (app.js): Actions first, LinkedIn as an icon next to the name; no Phone / Email / Skills / Gaps / French / English / Dutch / LinkedIn columns', function () {
+    $js = (string) file_get_contents(__DIR__ . '/../public/assets/app.js');
+    ok((bool) preg_match('~function candTable\(s, rows, chat\) \{\s*var cols = (\[.*?\]);~s', $js, $m), 'candTable columns');
+    preg_match_all('~\["(\w+)", "([^"]+)"\]~', $m[1], $cols);
+    eq(['Actions', 'Score', 'Name', 'Current title', 'Current company', 'Location', 'Employment type', 'Languages', 'Years exp.', 'LinkedIn status / flags'], $cols[2]);
+    eq([1, 1], [substr_count($js, 'candTable(s, rows, false)'), substr_count($js, 'candTable(s, rows, true)')], 'both kinds of search use it');
+    preg_match('~function candTable\(.*?\n    \}\n~s', $js, $fn);
+    foreach (['c.phone', 'c.email', 'c.skills', 'c.gaps', 'c.french', 'c.english', 'c.dutch'] as $no) ok(!str_contains($fn[0], $no), "the table does not show $no");
+    ok(str_contains($fn[0], 'class: "sd-s-li"') && str_contains($fn[0], 'target: "_blank"'), 'LinkedIn icon next to the name, new tab');
+    $css = (string) file_get_contents(__DIR__ . '/../public/assets/extra.css');
+    ok(str_contains($css, '.sd-s-cands th:nth-child(-n+3), .sd-s-cands td:nth-child(-n+3) { position: sticky;'), 'Actions, Score, Name sticky');
 });
