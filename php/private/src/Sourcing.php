@@ -293,7 +293,7 @@ final class SourcingStore
             'company' => (string) ($s['brief']['company'] ?? ''), 'project' => $s['project'], 'status' => $s['status'], 'phase' => $s['phase'] ?? '',
             'counts' => self::counts($s), 'file' => ['name' => $s['file']['name'] ?? null, 'url' => $s['file']['url'] ?? null],
             'research' => !empty($s['research']['waiting']) && in_array($s['status'], ['running', 'linkedin'], true), 'contract' => $s['contract'],
-            'needed' => (int) ($s['needed'] ?? 0), 'label' => Sourcing::label($s), 'progress' => Sourcing::progress($s)['text']];
+            'needed' => (int) ($s['needed'] ?? 0), 'label' => Sourcing::label($s), 'progress' => Sourcing::progress($s)['text'], 'source' => $s['source'] ?? 'auto'];
         $mark = $this->deletedMark($this->file($s['id']));
         JsonStore::update($this->dir . '/index.json', [], function ($d) use ($row, $mark) {
             $d = is_array($d) ? $d : [];
@@ -383,6 +383,10 @@ final class Sourcing
     public const UNVERIFIED_PENALTY = 5; // score points per unverified must-have
     public const UNVERIFIED_MAX = 15;
     public const CHECKS = ['years', 'tech', 'language', 'other'];
+    /** "Claude chat" searches: JP pastes a brief, our Claude chat "Candidates filtering and scoring" does the research and writes the people back. */
+    public const CHAT = 'claude';
+    public const CHAT_MAX = 50000;
+    public const PHONE_STATES = ['verified' => 'Verified', 'unverified' => 'Unverified', 'none' => 'None'];
     public const SETTINGS_FILE = 'sourcing-settings.json';
     public const PROJECTS_FILE = 'sourcing-projects.json';
 
@@ -593,6 +597,131 @@ TXT;
         return $this->view($s['id']) + ['projects' => $projects];
     }
 
+    public const CHAT_SYSTEM = <<<'TXT'
+You read one job brief for SwooScale, a Belgian recruitment agency. The brief can be in any format (an e-mail, a client brief, a table, notes, several languages). Extract only what it says; leave a field empty ([] or "" or null) when the brief does not say it. Never invent.
+- title: the job title. company: the end client (not an agency). location: the city or region of the job. officeAddress: the office address if given.
+- engagement: "permanent", "freelance" or "unknown".
+- target: the number of candidates the brief asks for, else null.
+- mustHaves: the mandatory criteria (must-haves, knock-outs, required), one short item each, with check: years (years of experience), tech (a technology, tool, certification or method), language (a spoken language), other.
+- niceToHaves: the other wanted skills. languages: spoken languages asked for. seniority: junior, medior, senior, lead, head or c-level, else "".
+- weights: the scoring weights table, only when the brief has one: one entry per criterion with the weight as written (e.g. "30%", "3", "x2").
+- include: people the brief names to include or to approach (name, LinkedIn URL if given, a short note). exclude: people the brief names to exclude or skip (same fields).
+Answer with JSON only.
+TXT;
+
+    private const CHAT_PERSON = ['type' => 'object', 'properties' => ['name' => ['type' => 'string'], 'linkedin' => ['type' => 'string'], 'note' => ['type' => 'string']],
+        'required' => ['name', 'linkedin', 'note'], 'additionalProperties' => false];
+
+    public const CHAT_SCHEMA = [
+        'type' => 'object',
+        'properties' => [
+            'title' => ['type' => 'string'], 'company' => ['type' => 'string'], 'location' => ['type' => 'string'], 'officeAddress' => ['type' => 'string'],
+            'engagement' => ['type' => 'string', 'enum' => ['permanent', 'freelance', 'unknown']], 'target' => ['type' => ['integer', 'null']],
+            'mustHaves' => ['type' => 'array', 'items' => ['type' => 'object', 'properties' => ['text' => ['type' => 'string'], 'check' => ['type' => 'string', 'enum' => self::CHECKS]],
+                'required' => ['text', 'check'], 'additionalProperties' => false]],
+            'niceToHaves' => ['type' => 'array', 'items' => ['type' => 'string']], 'languages' => ['type' => 'array', 'items' => ['type' => 'string']], 'seniority' => ['type' => 'string'],
+            'weights' => ['type' => 'array', 'items' => ['type' => 'object', 'properties' => ['criterion' => ['type' => 'string'], 'weight' => ['type' => 'string']],
+                'required' => ['criterion', 'weight'], 'additionalProperties' => false]],
+            'include' => ['type' => 'array', 'items' => self::CHAT_PERSON], 'exclude' => ['type' => 'array', 'items' => self::CHAT_PERSON],
+        ],
+        'required' => ['title', 'company', 'location', 'officeAddress', 'engagement', 'target', 'mustHaves', 'niceToHaves', 'languages', 'seniority', 'weights', 'include', 'exclude'],
+        'additionalProperties' => false,
+    ];
+
+    /** The parsed brief of a Claude chat search: the usual brief keys plus the weights table and the people named to include / exclude. */
+    public static function chatBrief(mixed $d): array
+    {
+        $d = is_array($d) ? $d : [];
+        $brief = self::cleanBrief(['title' => $d['title'] ?? '', 'company' => $d['company'] ?? '', 'officeCity' => $d['location'] ?? '', 'officeAddress' => $d['officeAddress'] ?? '',
+            'officeDays' => 'unknown', 'mustHaves' => $d['mustHaves'] ?? [], 'niceToHaves' => $d['niceToHaves'] ?? [], 'languages' => $d['languages'] ?? [],
+            'seniority' => $d['seniority'] ?? '', 'titles' => [], 'keywords' => []]);
+        $str = fn (mixed $v, int $len) => mb_substr(trim((string) (is_scalar($v) ? $v : '')), 0, $len);
+        $people = function (mixed $v) use ($str): array {
+            $out = [];
+            foreach (is_array($v) ? $v : [] as $p) {
+                $p = is_array($p) ? $p : ['name' => $p];
+                $name = $str($p['name'] ?? '', 120);
+                if ($name === '') continue;
+                $li = $str($p['linkedin'] ?? '', 300);
+                $out[] = ['name' => $name, 'linkedin' => SourcingRules::slug($li) ? SourcingRules::linkedinUrl($li) : '', 'note' => $str($p['note'] ?? '', 200)];
+            }
+            return array_slice($out, 0, 50);
+        };
+        $weights = [];
+        foreach (is_array($d['weights'] ?? null) ? $d['weights'] : [] as $w) {
+            if (!is_array($w) || ($c = $str($w['criterion'] ?? '', 150)) === '') continue;
+            $weights[] = ['criterion' => $c, 'weight' => $str($w['weight'] ?? '', 30)];
+        }
+        return $brief + ['weights' => array_slice($weights, 0, 25), 'include' => $people($d['include'] ?? []), 'exclude' => $people($d['exclude'] ?? [])];
+    }
+
+    /** The Atlas job for a brief only when it is clear: the only open job of that company, or a clearly best title match. Else null ("not linked"). */
+    public static function matchProject(array $projects, string $company, string $title): ?string
+    {
+        $ck = LeadSearch::companyKey($company);
+        if ($ck === '') return null;
+        $same = array_values(array_filter($projects, fn ($p) => LeadSearch::companyKey((string) $p['company']) === $ck));
+        if (count($same) === 1) return (string) $same[0]['id'];
+        $words = fn (string $x) => array_values(array_unique(array_filter(explode(' ', BePlaces::norm($x)), fn ($w) => mb_strlen($w) > 2)));
+        $tw = $words($title);
+        $scores = [];
+        foreach ($same as $p) $scores[(string) $p['id']] = $tw ? count(array_intersect($tw, $words((string) $p['name']))) / max(1, count($tw)) : 0;
+        arsort($scores);
+        $top = array_slice($scores, 0, 2, true);
+        $ids = array_keys($top);
+        if (!$ids || $top[$ids[0]] <= 0 || (isset($ids[1]) && $top[$ids[1]] >= $top[$ids[0]])) return null;
+        return $ids[0];
+    }
+
+    /**
+     * New search, Claude chat: JP pastes the brief (any format) and sends it. Claude reads it once (title, client, location, engagement,
+     * target, must-haves, weights, people to include / exclude); the Atlas job is matched when clear. Nothing is searched automatically:
+     * the Claude chat "Candidates filtering and scoring" picks it up on the LinkedIn research page and writes the people back.
+     */
+    public function createChat(mixed $text, array $opt = []): array
+    {
+        $llm = $this->requireAi();
+        $text = is_string($text) ? trim(str_replace("\r\n", "\n", $text)) : '';
+        if (mb_strlen($text) < 30) throw new ValidationError('Paste the job brief (the whole text).');
+        if (mb_strlen($text) > self::CHAT_MAX) throw new ValidationError('The brief is too long: at most 50,000 characters (this has ' . number_format(mb_strlen($text)) . ').');
+        $neededIn = $opt['needed'] ?? null;
+        $needed = $neededIn === null || $neededIn === '' ? null : self::needed($neededIn);
+        $contract = in_array($opt['contract'] ?? '', ['permanent', 'freelance'], true) ? (string) $opt['contract'] : null;
+        $projects = [];
+        try {
+            $projects = $this->projects();
+        } catch (\Throwable) {
+            // no Atlas job list: "not linked – choose"
+        }
+        $pid = is_string($opt['projectId'] ?? null) ? trim($opt['projectId']) : '';
+        $pick = fn (?string $id) => $id === null ? null : (array_values(array_filter($projects, fn ($p) => $p['id'] === $id))[0] ?? null);
+        if ($pid !== '' && !$pick($pid)) throw new ValidationError('That Atlas job is not open (any more).');
+        $r = $llm->json('sourcing_chat_brief', self::CHAT_SYSTEM, '<data>' . json_encode(['brief' => $text], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . '</data>',
+            self::CHAT_SCHEMA, 8000, 'low');
+        $d = is_array($r['data'] ?? null) ? $r['data'] : [];
+        $brief = self::chatBrief($d);
+        $needed ??= is_int($d['target'] ?? null) && $d['target'] > 0 ? max(5, min(200, $d['target'])) : self::DEFAULTS['needed'];
+        $contract ??= ($d['engagement'] ?? '') === 'freelance' ? 'freelance' : 'permanent';
+        $project = $pid !== '' ? $pick($pid) : $pick(self::matchProject($projects, $brief['company'], $brief['title']));
+        $settings = $this->settings();
+        $now = ($this->now)();
+        $s = ['id' => 's' . gmdate('YmdHis', $now) . bin2hex(random_bytes(2)), 'createdAt' => gmdate('c', $now), 'createdBy' => $this->user, 'source' => self::CHAT, 'status' => 'claude', 'phase' => '',
+            'jobUrl' => '', 'jobText' => $text, 'needed' => $needed, 'minScore' => 0, 'contract' => $contract, 'project' => $project,
+            'brief' => $brief, 'distanceKm' => $settings['distanceKm'], 'office' => null, 'limits' => ['maxClaudeEur' => $settings['maxClaudeEur'], 'maxProspeoCredits' => 0],
+            'clients' => $settings['clients'], 'progress' => ['page' => 1, 'pages' => null, 'prospeoDone' => true, 'atlasDone' => true, 'projectDone' => true, 'log' => []],
+            'usage' => ['prospeoCredits' => 0, 'claudeEur' => round((float) ($r['eur'] ?? 0), 4), 'claudeCalls' => 1, 'titles' => [], 'location' => ''],
+            'known' => self::NO_KNOWN, 'candidates' => [], 'file' => null, 'error' => null, 'ranked' => true,
+            'research' => ['waiting' => true, 'exhausted' => false, 'doneAt' => null, 'state' => 'waiting', 'reason' => '', 'since' => null, 'sessionUrl' => null]];
+        $s['office'] = self::office($s['brief']);
+        $s['progress']['log'][] = 'Brief sent to the Claude chat "Candidates filtering and scoring" by ' . $this->user . ': ' . $needed . ' candidates needed (no Atlas / Prospeo / LinkedIn run)';
+        $s['progress']['log'][] = $project ? 'Atlas job ' . ($pid !== '' ? 'chosen' : 'matched automatically') . ': ' . $project['name'] . ' · ' . $project['company'] : 'Atlas job: not linked – choose it on the search page';
+        $this->store->create($s);
+        if ($project) $this->refreshKnown($s['id']);
+        Audit::event('sourcing_brief', ['user' => $this->user, 'search' => $s['id'], 'chars' => mb_strlen($text), 'project' => $project ? ($pid !== '' ? 'chosen' : 'matched') : 'none',
+            'eur' => round((float) ($r['eur'] ?? 0), 4), 'kind' => 'claude chat']);
+        return $this->view($s['id']);
+    }
+
     /** "Candidates needed": a whole number from 5 to 200. */
     public static function needed(mixed $v): int
     {
@@ -646,7 +775,9 @@ TXT;
     {
         $projects = null;
         $s = $this->store->update($id, function ($s) use ($in, &$projects) {
-            if ($s['status'] !== 'draft') throw new AppError(409, 'STARTED', 'This search has started: the brief can no longer change.');
+            $chat = ($s['source'] ?? '') === self::CHAT;
+            if ($s['status'] !== 'draft' && !$chat) throw new AppError(409, 'STARTED', 'This search has started: the brief can no longer change.');
+            if ($chat && isset($in['brief'])) throw new AppError(409, 'CHAT_BRIEF', 'The brief of a Claude chat search cannot change: delete the search and paste the brief again.');
             if (isset($in['brief'])) {
                 $s['brief'] = self::cleanBrief($in['brief']);
                 $s['office'] = self::office($s['brief']);
@@ -668,9 +799,16 @@ TXT;
                     if (!$hit) throw new ValidationError('That Atlas job is not open (any more).');
                     $s['project'] = $hit;
                 }
+                if ($chat) $this->log($s, $s['project'] ? 'Atlas job linked by ' . $this->user . ': ' . $s['project']['name'] . ' · ' . $s['project']['company'] : 'Atlas job unlinked by ' . $this->user);
             }
+            if ($chat) $this->rerank($s);
             return $s;
         });
+        if (($s['source'] ?? '') === self::CHAT) {
+            if (array_key_exists('projectId', $in) && $s['project']) $this->refreshKnown($s['id']);
+            Audit::event('sourcing_save', ['user' => $this->user, 'search' => $s['id']]);
+            $this->publish($s['id']);
+        }
         return $this->view($s['id']);
     }
 
@@ -999,9 +1137,9 @@ TXT;
      * same Atlas job (any source, any status) and everyone in the Atlas job now (any stage, rejected too, read live).
      * Keys: LinkedIn /in/ slug, normalised name + current company, email (hashed), Atlas person id.
      */
-    private function knownStep(string $id): void
+    private function buildKnown(array $s): array
     {
-        $s = $this->store->get($id);
+        $id = $s['id'];
         $k = self::NO_KNOWN;
         $add = function (array $c, string $why, string $kind) use (&$k) {
             $hit = false;
@@ -1054,11 +1192,51 @@ TXT;
             }
         }
         $k['built'] = true;
+        return $k;
+    }
+
+    private function knownStep(string $id): void
+    {
+        $k = $this->buildKnown($this->store->get($id));
         $this->store->update($id, function ($s) use ($k) {
             $s['known'] = $k;
             $s['progress']['projectDone'] = true;
             $this->log($s, "Already known for this Atlas job: {$k['atlas']} in the Atlas job, {$k['earlier']} from earlier searches (skipped by every source)");
             $s['phase'] = 'atlas';
+            return $s;
+        });
+    }
+
+    /**
+     * Claude chat search: (re)build the "already known" list for its Atlas job (people in the job now, earlier searches, people kept
+     * from deleted searches). People of this search found to be known are moved to Excluded with the reason.
+     */
+    private function refreshKnown(string $id): void
+    {
+        $s = $this->store->get($id);
+        if (!$s['project']) return;
+        try {
+            $k = $this->buildKnown($s);
+        } catch (\Throwable $e) {
+            $this->store->update($id, function ($s) use ($e) {
+                $this->log($s, 'Already-known list not refreshed: ' . mb_substr($e->getMessage(), 0, 160));
+                return $s;
+            });
+            return;
+        }
+        $this->store->update($id, function ($s) use ($k) {
+            $s['known'] = $k;
+            $moved = 0;
+            foreach ($s['candidates'] as &$c) {
+                if (!in_array($c['status'], ['shortlist', 'reserve'], true) || !($why = self::knownReason($k, $c))) continue;
+                $c['status'] = 'excluded';
+                $c['why'] = $why;
+                $c['known'] = true;
+                $moved++;
+            }
+            unset($c);
+            $this->log($s, "Already known for this Atlas job: {$k['atlas']} in the Atlas job, {$k['earlier']} from earlier searches" . ($moved ? "; $moved people of this search moved to Excluded" : ''));
+            $this->rerank($s);
             return $s;
         });
     }
@@ -1375,6 +1553,11 @@ TXT;
     /** "32 of 50 found (Atlas 12, Prospeo 9, LinkedIn 11)". */
     public static function progress(array $s): array
     {
+        if (($s['source'] ?? '') === self::CHAT) {
+            $q = self::qualified($s);
+            $n = (int) ($s['needed'] ?? 0);
+            return ['found' => $q, 'needed' => $n, 'bySource' => ['claude' => $q], 'text' => min($q, $n) . " of $n found (Claude chat" . ($q > $n ? '; ' . ($q - $n) . ' in reserve' : '') . ')'];
+        }
         $by = ['atlas' => 0, 'prospeo' => 0, 'linkedin' => 0];
         foreach ($s['candidates'] ?? [] as $c) if (in_array($c['status'] ?? '', self::QUALIFIED, true)) $by[$c['source'] ?? 'prospeo'] = ($by[$c['source'] ?? 'prospeo'] ?? 0) + 1;
         $q = array_sum($by);
@@ -1397,6 +1580,7 @@ TXT;
     /** The status line shown on the dashboard and the search page. */
     public static function label(array $s): string
     {
+        if (($s['source'] ?? '') === self::CHAT) return self::chatLabel($s);
         $p = self::progress($s);
         return match ($s['status'] ?? '') {
             'draft' => 'Draft brief',
@@ -1408,6 +1592,25 @@ TXT;
         };
     }
 
+    /** Claude chat search: "Waiting for Claude" / "Claude researching since HH:MM" / "Done (X of N)". */
+    public static function chatLabel(array $s): string
+    {
+        $q = min(self::qualified($s), (int) $s['needed']);
+        $n = (int) $s['needed'];
+        if (($s['status'] ?? '') === 'done') return "Done ($q of $n)";
+        $st = self::chatState($s);
+        return ($st['state'] === 'running' ? 'Claude researching since ' . $st['since'] : 'Waiting for Claude') . " – $q of $n found";
+    }
+
+    /** @return array{state:string,since:?string} waiting | running | done */
+    public static function chatState(array $s): array
+    {
+        $r = $s['research'] ?? [];
+        if (($s['status'] ?? '') === 'done') return ['state' => 'done', 'since' => null];
+        if (($r['state'] ?? '') === 'running' && !empty($r['since'])) return ['state' => 'running', 'since' => self::brussels((int) strtotime((string) $r['since']))->format('H:i')];
+        return ['state' => 'waiting', 'since' => null];
+    }
+
     /**
      * After the Atlas/Prospeo job and after every LinkedIn change: "done" only when N qualified are reached (or the sources are
      * exhausted) AND every shortlisted person is verified or marked not found; else "linkedin" (waiting for LinkedIn research).
@@ -1415,6 +1618,10 @@ TXT;
      */
     private function finishState(array &$s): void
     {
+        if (($s['source'] ?? '') === self::CHAT) { // no LinkedIn verification: the chat's ranking is the result
+            $this->rerank($s);
+            return;
+        }
         if (!in_array($s['status'], ['running', 'linkedin', 'done'], true) || ($s['status'] === 'running' && $s['phase'] !== 'done')) return;
         $this->rerank($s);
         $q = self::qualified($s);
@@ -1477,6 +1684,7 @@ TXT;
             $s = $this->store->get($id);
         }
         $rank = fn ($c) => $c['score'] ?? -1;
+        $chat = ($s['source'] ?? '') === self::CHAT;
         $cands = $s['candidates'];
         usort($cands, fn ($a, $b) => [$rank($b), $a['name']] <=> [$rank($a), $b['name']]);
         $out = [];
@@ -1487,7 +1695,14 @@ TXT;
                 'employment' => SourcingRules::EMPLOYMENT_LABELS[$c['employment']] ?? 'Unclear', 'flags' => $c['flags'], 'mustHaves' => $c['mustHaves'], 'status' => $c['status'],
                 'why' => $c['why'], 'phone' => $c['status'] === 'approved' ? $c['phone'] : null, 'email' => $c['status'] === 'approved' ? $c['email'] : null,
                 'push' => $c['push'] ? ['state' => $c['push']['state'], 'error' => $c['push']['error'] ?? null, 'steps' => $c['push']['steps'] ?? []] : null,
-                'linkedinStatus' => self::liStatus($c), 'changes' => $c['changes'], 'known' => !empty($c['known']), 'ready' => self::ready($c)];
+                'linkedinStatus' => self::liStatus($c), 'changes' => $c['changes'], 'known' => !empty($c['known']), 'ready' => self::readyFor($s, $c)];
+            if ($chat) { // the chat's own results: contact details shown like approved people (JP's own research, stored in the search only)
+                $x = $c['chat'] ?? [];
+                $out[count($out) - 1] = array_replace($out[count($out) - 1], ['phone' => $c['phone'], 'email' => $c['email'], 'phoneVerified' => $x['phoneVerified'] ?? 'None',
+                    'employmentType' => ($x['employmentType'] ?? '') !== '' ? $x['employmentType'] : (SourcingRules::EMPLOYMENT_LABELS[$c['employment']] ?? 'Unclear'),
+                    'employmentEvidence' => $c['employmentNote'], 'breakdown' => $x['breakdown'] ?? '', 'inAtlas' => $x['inAtlas'] ?? '', 'cvOnFile' => $x['cvOnFile'] ?? '',
+                    'gaps' => $x['gaps'] ?? '', 'notes' => $x['notes'] ?? '', 'notReady' => self::chatNotReady($s, $c)]);
+            }
         }
         $langs = array_values(array_unique(array_filter(array_map(fn ($l) => SourcingRules::language((string) $l), $s['brief']['languages']))));
         foreach ($s['brief']['mustHaves'] as $m) if ($m['check'] === 'language' && ($l = SourcingRules::language($m['text']))) $langs[] = $l;
@@ -1497,7 +1712,8 @@ TXT;
             'office' => $s['office'], 'limits' => $s['limits'], 'usage' => $s['usage'], 'clients' => $s['clients'], 'log' => $s['progress']['log'],
             'counts' => SourcingStore::counts($s), 'research' => $s['research'], 'file' => $s['file'], 'error' => $s['error'], 'languages' => $langs,
             'fileName' => $this->fileName($s), 'needed' => $s['needed'], 'minScore' => $s['minScore'], 'progress' => self::progress($s), 'label' => $this->label2($s, $li = $this->linkedinState($s)),
-            'verification' => self::verification($s), 'linkedin' => $li, 'ready' => count(array_filter($s['candidates'], fn ($c) => self::ready($c))),
+            'verification' => self::verification($s), 'linkedin' => $li, 'ready' => count(array_filter($s['candidates'], fn ($c) => self::readyFor($s, $c))),
+            'source' => $s['source'] ?? 'auto', 'briefText' => $chat ? $s['jobText'] : null, 'chat' => $chat ? self::chatState($s) : null, 'mandatoryLangs' => self::mandatoryLangs($s),
             'known' => ['earlier' => $s['known']['earlier'], 'atlas' => $s['known']['atlas'], 'excluded' => count(array_filter($s['candidates'], fn ($c) => !empty($c['known'])))]],
             'candidates' => $out] + ['switches' => $this->status()];
     }
@@ -1511,6 +1727,45 @@ TXT;
         if (!in_array($c['status'] ?? '', ['shortlist', 'approved'], true) || ($c['li']['status'] ?? '') !== 'verified') return false;
         foreach ($c['flags'] ?? [] as $f) if (preg_match(self::OPEN_FLAG, (string) $f) && !preg_match('~confirm on call~i', (string) $f)) return false;
         return true;
+    }
+
+    /** "Ready for JP" for either kind of search. */
+    public static function readyFor(array $s, array $c): bool
+    {
+        return ($s['source'] ?? '') === self::CHAT ? !self::chatNotReady($s, $c) : self::ready($c);
+    }
+
+    /** Spoken languages the brief makes mandatory (must-haves of type language) among French and English. */
+    public static function mandatoryLangs(array $s): array
+    {
+        $out = [];
+        foreach ($s['brief']['mustHaves'] ?? [] as $m) {
+            $l = ($m['check'] ?? '') === 'language' ? SourcingRules::language((string) $m['text']) : null;
+            if (in_array($l, ['french', 'english'], true)) $out[] = $l;
+        }
+        return array_values(array_unique($out));
+    }
+
+    /**
+     * Claude chat "Ready for JP": shortlisted, phone Verified, employment type matches the brief, French / English not "Unconfirmed"
+     * when the brief makes them mandatory, and the location within the distance limit (when the office is known).
+     * @return string[] what is still missing (empty = ready)
+     */
+    public static function chatNotReady(array $s, array $c): array
+    {
+        if (!in_array($c['status'] ?? '', ['shortlist', 'approved'], true)) return ['not shortlisted'];
+        $why = [];
+        if (($c['chat']['phoneVerified'] ?? 'None') !== 'Verified') $why[] = 'phone not verified';
+        $want = $s['contract'] === 'freelance' ? 'freelance' : 'employee';
+        if (($c['employment'] ?? '') !== $want) $why[] = 'employment type ' . (SourcingRules::EMPLOYMENT_LABELS[$c['employment'] ?? 'unclear'] ?? 'Unclear') . ' (brief: ' . ($want === 'freelance' ? 'Freelance' : 'Permanent') . ')';
+        foreach (self::mandatoryLangs($s) as $l) {
+            $v = trim((string) ($c[$l] ?? ''));
+            if ($v === '' || preg_match('~unconfirm|unknown|not confirmed|^(none|no|n/?a|-)$~i', $v)) $why[] = ucfirst($l) . ' unconfirmed (mandatory)';
+        }
+        if (!empty($c['abroad'])) $why[] = 'lives outside Belgium';
+        elseif ($s['office'] && ($c['distanceKm'] ?? null) === null) $why[] = 'location not checked';
+        elseif ($s['office'] && $c['distanceKm'] > $s['distanceKm']) $why[] = "{$c['distanceKm']} km from the office (limit {$s['distanceKm']} km)";
+        return $why;
     }
 
     /** The status line, with the LinkedIn state as the one source of truth (a run in progress = "LinkedIn research running"). */
@@ -1703,9 +1958,11 @@ TXT;
         if (!in_array($c['status'], ['shortlist', 'approved'], true)) throw new AppError(409, 'NOT_SHORTLISTED', 'Only shortlisted people can be approved.');
         if (!$s['project']) throw new ValidationError('This search has no Atlas job.');
         if (($c['push']['state'] ?? '') === 'done') return $this->view($id) + ['message' => $c['name'] . ' is already in Atlas ✓'];
-        $reveal = $c['source'] !== 'atlas' && empty($c['push']['steps']['enrich']);
+        $reveal = self::needsReveal($c);
+        $have = $c['source'] !== 'atlas' && !$reveal && empty($c['push']['steps']['enrich']);
         if (!$confirm) {
-            throw new AppError(400, 'CONFIRM_REQUIRED', 'Approve ' . $c['name'] . '? ' . ($reveal ? 'Prospeo reveals their email and mobile (up to 11 credits). ' : '')
+            throw new AppError(400, 'CONFIRM_REQUIRED', 'Approve ' . $c['name'] . '? ' . ($reveal ? (($c['phone'] || $c['email']) ? 'Prospeo looks up the missing ' . ($c['phone'] ? 'email' : 'mobile') . ' (up to 11 credits; the imported ' . ($c['phone'] ? 'phone' : 'email') . ' is kept). ' : 'Prospeo reveals their email and mobile (up to 11 credits). ') : '')
+                . ($have ? 'The imported phone and email are used (no Prospeo credits). ' : '')
                 . 'They are added to Atlas job "' . $s['project']['name'] . '" (first stage) with a note. Nothing is sent to the candidate.');
         }
         if (!$this->writesOn()) {
@@ -1735,8 +1992,9 @@ TXT;
                 // 0. the logged-in user must be an Atlas user (checked before any credit is spent)
                 $owner = $this->owner();
                 // 1. Prospeo: email + mobile (once)
-                if ($c['source'] !== 'atlas' && empty($steps['enrich'])) {
-                    $contact = $this->enrich($c);
+                if (self::needsReveal($c) && empty($steps['enrich'])) {
+                    $found = $this->enrich($c);
+                    $contact = ['email' => $c['email'] ?: $found['email'], 'phone' => $c['phone'] ?: $found['phone']]; // the imported ones first
                     $steps['enrich'] = true;
                     $save(['steps' => ['enrich' => true], 'contact' => $contact]);
                     $c['email'] = $contact['email'];
@@ -1775,6 +2033,12 @@ TXT;
             $this->publish($id);
             return $this->view($id) + ['message' => $c['name'] . ' is in Atlas ✓'];
         });
+    }
+
+    /** Prospeo only for what is missing: Atlas people never, people with an imported phone AND email never. */
+    private static function needsReveal(array $c): bool
+    {
+        return $c['source'] !== 'atlas' && empty($c['push']['steps']['enrich']) && !($c['phone'] && $c['email']);
     }
 
     /** @return array{email:?string,phone:?string} */
@@ -1896,6 +2160,10 @@ TXT;
             if (!flock($fh, LOCK_EX | LOCK_NB)) throw new AppError(409, 'SEARCH_RUNNING', 'This search is running a step right now. Stop or wait for the LinkedIn run first, then try again.');
             $s = $this->store->delete($id, function (array $s) use ($keepKnown, &$kept) {
                 if ($this->linkedinState($s)['state'] === 'running') throw new AppError(409, 'LINKEDIN_RUNNING', 'LinkedIn research is in progress on this search. Stop or wait for the LinkedIn run first.');
+                $cs = ($s['source'] ?? '') === self::CHAT ? self::chatState($s) : null;
+                if ($cs && $cs['state'] === 'running' && (int) strtotime((string) $s['research']['since']) > ($this->now)() - self::RUN_HOURS * 3600) {
+                    throw new AppError(409, 'CLAUDE_RUNNING', 'Claude is researching this search (since ' . $cs['since'] . '). Press "Research done" on the research page first, or wait.');
+                }
                 if ($keepKnown && $s['project']) $kept = $this->keepKnown($s);
             });
         } finally {
@@ -2029,6 +2297,7 @@ TXT;
     /** LinkedIn status of a search: Off / Waiting (why) / Running since HH:MM (session link) / Done / Not started (reason). */
     public function linkedinState(array $s): array
     {
+        if (($s['source'] ?? '') === self::CHAT) return ['state' => 'off', 'text' => 'Not used (Claude chat search)', 'since' => null, 'sessionUrl' => null, 'reason' => '', 'banner' => null];
         $r = $s['research'];
         if (empty($r['waiting'])) return ['state' => 'off', 'text' => 'Off (no LinkedIn research for this search)', 'since' => null, 'sessionUrl' => null, 'reason' => ''];
         $state = (string) $r['state'];
@@ -2105,6 +2374,17 @@ TXT;
     public function researchStart(string $id): array
     {
         $now = ($this->now)();
+        if (($this->store->get($id)['source'] ?? '') === self::CHAT) { // "Claude researching since HH:MM" (no LinkedIn run, no task trigger)
+            $this->refreshKnown($id);
+            $this->store->update($id, function ($s) use ($now) {
+                $s['status'] = 'claude';
+                $s['research'] = array_replace($s['research'], ['state' => 'running', 'reason' => '', 'since' => gmdate('c', $now), 'doneAt' => null]);
+                $this->log($s, 'Claude research started (' . $this->user . ')');
+                return $s;
+            });
+            Audit::event('claude_research_start', ['user' => $this->user, 'search' => $id]);
+            return $this->researchQueue();
+        }
         $this->store->update($id, function ($s) use ($now) {
             if (!in_array($s['status'], ['running', 'linkedin'], true)) throw new AppError(409, 'NOT_WAITING', 'This search is not waiting for LinkedIn research.');
             $s['research'] = array_replace($s['research'], ['state' => 'running', 'reason' => '', 'since' => gmdate('c', $now)]);
@@ -2139,7 +2419,29 @@ TXT;
                     'unverified' => array_values(array_column(array_filter($c['mustHaves'], fn ($m) => ($m['status'] ?? '') === 'unverified'), 'text'))], $verify),
                 'known' => $known];
         }
-        return ['searches' => $out, 'budget' => $this->budget(), 'run' => $this->runInProgress()];
+        return ['searches' => $out, 'claude' => $this->chatQueue(), 'budget' => $this->budget(), 'run' => $this->runInProgress()];
+    }
+
+    /** "Waiting for Claude" on the research page, oldest first: the full brief, target, Atlas job and the already-known list. */
+    public function chatQueue(): array
+    {
+        $rows = array_filter($this->store->all(($this->now)()), fn ($r) => ($r['status'] ?? '') === 'claude');
+        usort($rows, fn ($a, $b) => strcmp((string) $a['createdAt'], (string) $b['createdAt']));
+        $out = [];
+        foreach ($rows as $row) {
+            try {
+                $s = $this->store->get($row['id']);
+            } catch (AppError) {
+                continue;
+            }
+            $known = array_merge(array_map(fn ($k) => ['name' => $k['name'], 'linkedin' => $k['linkedin'], 'reason' => $k['reason']], $s['known']['list']),
+                array_map(fn ($c) => ['name' => $c['name'], 'linkedin' => $c['linkedin'], 'reason' => 'in this search (' . ($c['why'] !== '' ? $c['why'] : $c['status']) . ')'], $s['candidates']));
+            $out[] = ['id' => $s['id'], 'createdAt' => $s['createdAt'], 'createdBy' => $s['createdBy'], 'title' => $s['brief']['title'], 'company' => $s['brief']['company'],
+                'briefText' => $s['jobText'], 'brief' => $s['brief'], 'needed' => $s['needed'], 'contract' => $s['contract'], 'project' => $s['project'],
+                'office' => $s['brief']['officeCity'] ?: ($s['office']['name'] ?? null), 'distanceKm' => $s['distanceKm'], 'state' => self::chatState($s), 'label' => self::chatLabel($s),
+                'progress' => self::progress($s), 'counts' => SourcingStore::counts($s), 'knownBuilt' => !empty($s['known']['built']), 'known' => $known];
+        }
+        return $out;
     }
 
     public static function rulesText(array $s): array
@@ -2313,6 +2615,7 @@ TXT;
     public function addBulk(string $id, mixed $json): array
     {
         $items = self::bulkItems($json);
+        if (($this->store->get($id)['source'] ?? '') === self::CHAT) return $this->addChatBulk($id, $items);
         $this->researchable($this->store->get($id));
         $results = [];
         $added = [];
@@ -2342,6 +2645,188 @@ TXT;
         ksort($results);
         Audit::event('sourcing_add_bulk', ['user' => $this->user, 'search' => $id, 'rows' => count($items), 'saved' => count($added)]);
         return $this->researchQueue() + ['results' => array_values($results), 'search' => $id, 'kind' => 'add', 'message' => 'Bulk add: ' . count($added) . ' of ' . count($items) . ' saved'];
+    }
+
+    /** A field of a bulk row under any of its names (snake_case from the chat, camelCase from the older format). */
+    private static function bulkAny(array $r, string ...$keys): string
+    {
+        foreach ($keys as $k) if (($v = self::bulkStr($r, $k)) !== '') return $v;
+        return '';
+    }
+
+    /** Yes / No fields (true/false, "yes"/"no"); anything else as written. */
+    private static function bulkYesNo(array $r, string ...$keys): string
+    {
+        foreach ($keys as $k) {
+            if (!array_key_exists($k, $r) || $r[$k] === null) continue;
+            $v = $r[$k];
+            if (is_bool($v)) return $v ? 'Yes' : 'No';
+            $t = strtolower(trim((string) (is_scalar($v) ? $v : '')));
+            if (in_array($t, ['yes', 'true', '1', 'y', 'ja', 'oui'], true)) return 'Yes';
+            if (in_array($t, ['no', 'false', '0', 'n', 'nee', 'non'], true)) return 'No';
+            return mb_substr(trim((string) (is_scalar($v) ? $v : '')), 0, 40);
+        }
+        return '';
+    }
+
+    /** One row of the Claude chat's results as a candidate (validated). The chat's score is kept; phones and emails stay in the search file only. */
+    public static function chatCandidate(array $r): array
+    {
+        $name = self::bulkAny($r, 'name');
+        if ($name === '') $name = trim(self::bulkAny($r, 'first_name', 'firstName') . ' ' . self::bulkAny($r, 'last_name', 'lastName'));
+        if ($name === '' || mb_strlen($name) > 120) throw new ValidationError('Give name, or first_name + last_name.');
+        $li = self::bulkAny($r, 'linkedin_url', 'linkedinUrl', 'linkedin');
+        if ($li !== '' && !SourcingRules::slug($li)) throw new ValidationError('linkedin_url must be a linkedin.com/in/… link.');
+        $excluded = ($r['excluded'] ?? false) === true || in_array(strtolower(self::bulkStr($r, 'excluded')), ['yes', 'true'], true);
+        $reason = self::bulkAny($r, 'reason', 'exclusion_reason');
+        if ($excluded && $reason === '') throw new ValidationError('An excluded row needs a reason.');
+        $score = $r['score'] ?? null;
+        if (is_string($score)) $score = trim($score) === '' ? null : (is_numeric(trim($score)) ? trim($score) + 0 : 'bad');
+        if ($score !== null && (!(is_int($score) || is_float($score)) || $score < 0 || $score > 100)) throw new ValidationError('score must be a number from 0 to 100.');
+        if (!$excluded && $score === null) throw new ValidationError('score (0-100) is required, or "excluded": true with a reason.');
+        $phone = self::bulkAny($r, 'phone');
+        if ($phone !== '' && !preg_match('~^\+?[0-9 ()./-]{6,40}$~', $phone)) throw new ValidationError('phone must be a phone number (digits, +, spaces).');
+        $pv = strtolower(self::bulkAny($r, 'phone_verified', 'phoneVerified'));
+        if ($pv === '') $pv = $phone !== '' ? 'unverified' : 'none';
+        if (!isset(self::PHONE_STATES[$pv])) throw new ValidationError('phone_verified must be Verified, Unverified or None.');
+        $email = self::bulkAny($r, 'email');
+        if ($email !== '' && (mb_strlen($email) > 200 || !filter_var($email, FILTER_VALIDATE_EMAIL))) throw new ValidationError('email is not a valid address.');
+        $empRaw = mb_substr(self::bulkAny($r, 'employment_type', 'employmentType'), 0, 60);
+        $e = strtolower($empRaw);
+        $emp = preg_match('~freelan|self[- ]?employ|zelfstandig|ind[eé]pend|contractor|zzp~u', $e) ? 'freelance'
+            : (preg_match('~interim~', $e) ? 'interim' : (preg_match('~perman|employ|cdi|vast|loondienst|salari~', $e) ? 'employee' : 'unclear'));
+        $sk = $r['skills'] ?? null;
+        $skills = [];
+        if (is_array($sk) && $sk && !array_is_list($sk)) {
+            foreach ($sk as $k => $v) $skills[] = trim((string) $k) . '=' . (is_bool($v) ? ($v ? 'Yes' : 'No') : (is_scalar($v) ? trim((string) $v) : ''));
+        } elseif (is_array($sk)) {
+            foreach ($sk as $v) if (is_scalar($v)) $skills[] = trim((string) $v);
+        } elseif (is_string($sk)) {
+            $skills = array_map('trim', preg_split('~[;\n]|,(?![^(]*\))~', $sk) ?: []);
+        }
+        $skills = array_slice(array_values(array_filter(array_map(fn ($x) => mb_substr($x, 0, 120), $skills), fn ($x) => $x !== '' && $x !== '=')), 0, 40);
+        $bd = $r['score_breakdown'] ?? $r['scoreBreakdown'] ?? '';
+        if (is_array($bd)) {
+            $parts = [];
+            foreach ($bd as $k => $v) $parts[] = (is_int($k) ? '' : $k . ': ') . (is_scalar($v) ? (string) $v : json_encode($v, JSON_UNESCAPED_UNICODE));
+            $bd = implode('; ', $parts);
+        }
+        $notes = mb_substr(self::bulkAny($r, 'notes'), 0, 2000);
+        $c = self::candidate(['source' => self::CHAT, 'name' => $name, 'linkedin' => $li, 'company' => self::bulkAny($r, 'current_company', 'currentCompany', 'company'),
+            'title' => self::bulkAny($r, 'current_title', 'currentTitle', 'title'), 'location' => self::bulkAny($r, 'location', 'city'), 'emails' => $email !== '' ? [$email] : []]);
+        $c['score'] = $score === null ? null : (int) round($score);
+        $c['reason'] = mb_substr($notes, 0, 300);
+        $c['skills'] = $skills;
+        $c['employment'] = $emp;
+        $c['employmentNote'] = mb_substr(self::bulkAny($r, 'freelance_evidence', 'freelanceEvidence', 'employment_evidence'), 0, 300);
+        $c['french'] = mb_substr(self::bulkAny($r, 'french'), 0, 120) ?: null;
+        $c['english'] = mb_substr(self::bulkAny($r, 'english'), 0, 120) ?: null;
+        $c['phone'] = $phone !== '' ? $phone : null;
+        $c['email'] = $email !== '' ? $email : null;
+        $c['ruled'] = true; // the chat applied the brief's rules; ours never re-judge or re-score them
+        $c['li'] = null;
+        $c['chat'] = ['phoneVerified' => self::PHONE_STATES[$pv], 'employmentType' => $empRaw, 'breakdown' => mb_substr(is_scalar($bd) ? trim((string) $bd) : '', 0, 1000),
+            'inAtlas' => self::bulkYesNo($r, 'in_atlas', 'inAtlas'), 'cvOnFile' => self::bulkYesNo($r, 'cv_on_file', 'cvOnFile'), 'gaps' => mb_substr(self::bulkAny($r, 'gaps'), 0, 1000),
+            'notes' => $notes, 'excluded' => $excluded ? mb_substr($reason, 0, 300) : null];
+        $c['status'] = 'shortlist'; // placed by the ranking right after (a new person is never "moved up from Reserve")
+        return $c;
+    }
+
+    /** Distance to the office for a chat result (never excludes: "location in range" is part of Ready for JP). */
+    private static function placeChat(array $s, array &$c): void
+    {
+        $country = BePlaces::country((string) $c['location']);
+        $place = BePlaces::find((string) $c['location']);
+        $c['region'] = $place['region'] ?? BePlaces::region((string) $c['location']);
+        $c['distanceKm'] = $place && $s['office'] ? (int) round(BePlaces::km($s['office'], $place)) : null;
+        $c['abroad'] = $country !== null && $country !== 'Belgium';
+        if (!$place && !$c['abroad']) $c['flags'][] = 'Location unverified';
+    }
+
+    /**
+     * Bulk add for a Claude chat search: the chat's full results. Its score and breakdown are kept (no Claude re-scoring); ranked by
+     * score, top N = shortlist, the rest = Reserve. Duplicates are refused per row; already-known people, people the brief says to
+     * exclude and rows the chat marked "excluded" go to the Excluded tab with the reason.
+     */
+    private function addChatBulk(string $id, array $items): array
+    {
+        $s0 = $this->store->get($id);
+        if (!in_array($s0['status'], ['claude', 'done'], true)) throw new AppError(409, 'NOT_CHAT', 'This search is not waiting for Claude.');
+        if ($s0['project'] && empty($s0['known']['built'])) $this->refreshKnown($id);
+        $results = [];
+        $prepared = [];
+        foreach ($items as $i => $r) {
+            try {
+                $prepared[$i] = self::chatCandidate(self::bulkRow($r));
+                $prepared[$i]['addedBy'] = $this->user;
+            } catch (AppError $e) {
+                $results[$i] = ['row' => $i + 1, 'who' => self::bulkWho($r) ?: (is_array($r) ? trim(self::bulkAny($r, 'first_name') . ' ' . self::bulkAny($r, 'last_name')) : ''), 'ok' => false, 'message' => $e->getMessage()];
+            }
+        }
+        $ids = [];
+        if ($prepared) {
+            $this->store->update($id, function ($s) use ($prepared, &$results, &$ids) {
+                $named = function (array $list, array $c): ?array {
+                    foreach ($list as $p) {
+                        if (($p['linkedin'] !== '' && SourcingRules::slug($p['linkedin']) === SourcingRules::slug($c['linkedin'])) || SourcingRules::nameKey($p['name']) === SourcingRules::nameKey($c['name'])) return $p;
+                    }
+                    return null;
+                };
+                $added = $out = 0;
+                $batch = []; // match key => row number in this save
+                foreach ($prepared as $i => $c) {
+                    $keys = array_merge(SourcingRules::keys($c), array_map(fn ($e) => 'em:' . $e, $c['emailKeys']));
+                    $twin = null;
+                    foreach ($keys as $k) if (isset($batch[$k])) { $twin = $batch[$k]; break; }
+                    if ($twin !== null) {
+                        $results[$i] = ['row' => $i + 1, 'who' => $c['name'], 'ok' => false, 'message' => "Duplicate of row $twin in this save"];
+                        continue;
+                    }
+                    $dup = null;
+                    foreach ($s['candidates'] as $x) {
+                        if (array_intersect(SourcingRules::keys($x), SourcingRules::keys($c)) || array_intersect($x['emailKeys'] ?? [], $c['emailKeys'])) { $dup = $x; break; }
+                    }
+                    if ($dup) {
+                        $results[$i] = ['row' => $i + 1, 'who' => $c['name'], 'ok' => false, 'message' => 'Already in this search (' . ($dup['why'] !== '' ? $dup['why'] : $dup['status']) . ')'];
+                        continue;
+                    }
+                    self::placeChat($s, $c);
+                    if ($c['chat']['excluded'] !== null) {
+                        $c['status'] = 'excluded';
+                        $c['why'] = 'Excluded by Claude: ' . $c['chat']['excluded'];
+                    } elseif ($why = self::knownReason($s['known'], $c)) {
+                        $c['status'] = 'excluded';
+                        $c['why'] = $why;
+                        $c['known'] = true;
+                    } elseif ($p = $named($s['brief']['exclude'] ?? [], $c)) {
+                        $c['status'] = 'excluded';
+                        $c['why'] = 'Named in the brief: exclude' . ($p['note'] !== '' ? ' (' . $p['note'] . ')' : '');
+                    } elseif ($named($s['brief']['include'] ?? [], $c)) {
+                        $c['flags'][] = 'Named in the brief: include';
+                    }
+                    if ($c['status'] === 'excluded') $out++;
+                    self::merge($s, [$c]);
+                    foreach ($keys as $k) $batch[$k] = $i + 1;
+                    $ids[$i] = $s['candidates'][count($s['candidates']) - 1]['id'];
+                    $added++;
+                }
+                $this->rerank($s, 'Claude chat results');
+                $s['ranked'] = true;
+                if ($added) $this->log($s, "Claude chat results: $added people added by " . $this->user . ($out ? " ($out excluded)" : '') . ' · ' . self::progress($s)['text']);
+                return $s;
+            });
+        }
+        $after = $this->store->get($id);
+        foreach ($ids as $i => $cid) {
+            $c = $after['candidates'][$this->candidateIndex($after, $cid)];
+            $sc = $c['score'] !== null ? " ({$c['score']}/100)" : '';
+            $results[$i] = ['row' => $i + 1, 'who' => $c['name'], 'ok' => true, 'message' => 'Saved – ' . match ($c['status']) {
+                'shortlist' => 'shortlisted' . $sc, 'reserve' => 'Reserve' . $sc, 'excluded' => 'excluded: ' . $c['why'], default => $c['status'] }];
+        }
+        ksort($results);
+        if ($ids) $this->publish($id);
+        Audit::event('sourcing_add_bulk', ['user' => $this->user, 'search' => $id, 'rows' => count($items), 'saved' => count($ids), 'kind' => 'claude chat']);
+        return $this->researchQueue() + ['results' => array_values($results), 'search' => $id, 'kind' => 'add', 'message' => 'Bulk add: ' . count($ids) . ' of ' . count($items) . ' saved'];
     }
 
     /**
@@ -2502,6 +2987,19 @@ TXT;
     /** The task (or JP) has no more LinkedIn people to find for this search; the run ends and another waiting search may start. */
     public function researchDone(string $id): array
     {
+        if (($this->store->get($id)['source'] ?? '') === self::CHAT) {
+            $this->store->update($id, function ($s) {
+                $this->rerank($s);
+                $s['status'] = 'done';
+                $s['research'] = array_replace($s['research'], ['state' => 'done', 'exhausted' => true, 'doneAt' => gmdate('c', ($this->now)())]);
+                $s['doneAt'] = gmdate('c', ($this->now)());
+                $this->log($s, 'Claude research done (' . $this->user . '): ' . self::progress($s)['text']);
+                return $s;
+            });
+            Audit::event('claude_research_done', ['user' => $this->user, 'search' => $id]);
+            $this->publish($id);
+            return $this->view($id);
+        }
         $this->store->update($id, function ($s) {
             $s['research']['exhausted'] = true;
             if ($s['research']['state'] === 'running') $s['research']['state'] = 'waiting';
@@ -2546,11 +3044,50 @@ TXT;
             $c['score'] ?? 'Not scored'];
     }
 
+    public const CHAT_COLUMNS = ['Score', 'Score breakdown', 'Name', 'Title', 'Company', 'Location', 'Distance to office (km)', 'Employment type', 'Employment evidence',
+        'Phone', 'Phone verified', 'Email', 'French', 'English', 'Skills', 'In Atlas', 'CV on file', 'Gaps', 'LinkedIn', 'Notes', 'Not ready because'];
+
+    private static function chatRow(array $c): array
+    {
+        return [$c['score'] ?? '', $c['breakdown'], $c['name'], $c['title'], $c['company'], $c['location'], $c['distanceKm'] ?? '', $c['employmentType'], $c['employmentEvidence'],
+            (string) ($c['phone'] ?? ''), $c['phoneVerified'], (string) ($c['email'] ?? ''), $c['french'] ?? '', $c['english'] ?? '', implode('; ', $c['skills']), $c['inAtlas'],
+            $c['cvOnFile'], $c['gaps'], $c['linkedin'], $c['notes'], implode('; ', $c['notReady'])];
+    }
+
+    /** Excel of a Claude chat search: the chat's columns; the full brief in the Notes sheet. */
+    private function chatExcel(array $s, array $v): array
+    {
+        $ready = $cands = $reserve = [self::CHAT_COLUMNS];
+        $excl = [['Name', 'LinkedIn', 'Score', 'Reason']];
+        foreach ($v['candidates'] as $c) {
+            if ($c['ready']) $ready[] = self::chatRow($c);
+            if (in_array($c['status'], ['shortlist', 'approved'], true)) $cands[] = self::chatRow($c);
+            elseif ($c['status'] === 'reserve') $reserve[] = self::chatRow($c);
+            else $excl[] = [$c['name'], $c['linkedin'], $c['score'] ?? '', $c['why'] !== '' ? $c['why'] : ucfirst($c['status'])];
+        }
+        $b = $s['brief'];
+        $n = SourcingStore::counts($s);
+        $notes = [['Item', 'Value'], ['Search', $b['title'] . ' · ' . $b['company']], ['Source', 'Claude chat "Candidates filtering and scoring"'], ['Status', self::chatLabel($s)],
+            ['Created', substr($s['createdAt'], 0, 16) . ' UTC by ' . $s['createdBy']], ['Atlas job', $s['project'] ? $s['project']['name'] . ' (' . $s['project']['company'] . ')' : 'not linked'],
+            ['Engagement', ucfirst($s['contract'])], ['Candidates needed', (string) $s['needed']], ['Location', trim($b['officeAddress'] . ' ' . $b['officeCity'])],
+            ['Must-haves', implode("\n", array_map(fn ($m) => $m['text'], $b['mustHaves']))], ['Nice-to-haves', implode("\n", $b['niceToHaves'])],
+            ['Scoring weights', implode("\n", array_map(fn ($w) => $w['criterion'] . ': ' . $w['weight'], $b['weights'] ?? []))],
+            ['Named to include', implode("\n", array_map(fn ($p) => trim($p['name'] . ' ' . $p['linkedin'] . ' ' . $p['note']), $b['include'] ?? []))],
+            ['Named to exclude', implode("\n", array_map(fn ($p) => trim($p['name'] . ' ' . $p['linkedin'] . ' ' . $p['note']), $b['exclude'] ?? []))],
+            ['Ready for JP', count($ready) - 1 . ' (shortlisted, phone verified, employment type as the brief, mandatory French / English confirmed, within ' . $s['distanceKm'] . ' km)'],
+            ['Shortlisted', (string) $n['shortlist']], ['Reserve', (string) $n['reserve']], ['Approved (in Atlas)', (string) $n['approved']], ['Excluded', (string) $n['excluded']],
+            ['Rejected by JP', (string) $n['rejected']], ['Progress log', implode("\n", array_slice($s['progress']['log'], -40))]];
+        foreach (mb_str_split($s['jobText'] !== '' ? $s['jobText'] : ' ', 30000) as $i => $part) $notes[] = [$i === 0 ? 'Brief (as pasted)' : 'Brief (continued)', $part];
+        $bytes = XlsxWriter::build(['Ready for JP' => $ready, 'Candidates' => $cands, 'Reserve' => $reserve, 'Excluded' => $excl, 'Notes' => $notes]);
+        return ['name' => $this->fileName($s), 'bytes' => $bytes];
+    }
+
     /** @return array{name:string,bytes:string} */
     public function excel(string $id): array
     {
         $s = $this->store->get($id);
         $v = $this->view($id);
+        if (($s['source'] ?? '') === self::CHAT) return $this->chatExcel($s, $v);
         $cands = [self::COLUMNS];
         $ready = [self::COLUMNS];
         $reserve = [self::COLUMNS];

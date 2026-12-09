@@ -608,3 +608,9 @@ button.sd-o-action:hover { background: #33224f; }
 .sd-s-bulk { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; min-height: 180px; width: 100%; }
 .sd-s-bulk-results { margin: 4px 0 0 20px; padding: 0; display: grid; gap: 2px; font-size: 13px; }
 .sd-s-ok { color: var(--sd-text, inherit); }
+
+/* Candidate Sourcing: New search paste box, Claude chat searches */
+.sd-s-brief { min-height: 320px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.45; }
+.sd-s-more > summary { cursor: pointer; margin-bottom: 8px; }
+.sd-s-brieftext { max-height: 480px; }
+.sd-s-score[title] { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }

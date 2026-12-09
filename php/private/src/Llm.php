@@ -292,6 +292,7 @@ final class MockLlm implements Llm
             'jd_parse' => self::parse((string) ($d['jobDescription'] ?? '')),
             'jd_score' => self::score($d['requirements'] ?? [], $d['candidates'] ?? []),
             'sourcing_brief' => self::brief((string) ($d['jobDescription'] ?? '')),
+            'sourcing_chat_brief' => self::chatBrief((string) ($d['brief'] ?? '')),
             'sourcing_score' => self::sourcingScore($d['brief'] ?? [], $d['candidates'] ?? []),
             default => [],
         };
@@ -342,6 +343,32 @@ final class MockLlm implements Llm
             'officeDays' => str_contains($lower, 'remote') ? 'no' : (str_contains($lower, 'office days') ? 'yes' : 'unknown'),
             'contractType' => str_contains($lower, 'freelance') ? 'freelance' : 'permanent', 'mustHaves' => $must, 'niceToHaves' => $nice, 'languages' => $langs,
             'seniority' => str_contains($lower, 'senior') ? 'senior' : 'medior', 'searchTitles' => $titles, 'keywords' => array_slice(Skills::extract($jd), 0, 8)];
+    }
+
+    /** Candidate Sourcing "Claude chat" brief from "Title:", "Client:", "Location:", "Engagement:", "Target:", "Must:", "Weight: x = y", "Include:", "Exclude:" lines. */
+    private static function chatBrief(string $b): array
+    {
+        $line = fn (string $k) => preg_match('~^\s*' . $k . '\s*:\s*(.+)$~mi', $b, $m) ? trim($m[1]) : '';
+        $all = fn (string $k) => preg_match_all('~^\s*' . $k . '\s*:\s*(.+)$~mi', $b, $mm) ? array_map('trim', $mm[1]) : [];
+        $must = [];
+        foreach ($all('Must') as $t) $must[] = ['text' => $t, 'check' => preg_match('~years~i', $t) ? 'years' : (preg_match('~dutch|french|english~i', $t) ? 'language' : 'tech')];
+        $weights = [];
+        foreach ($all('Weight') as $w) { [$c, $v] = array_map('trim', explode('=', $w, 2) + [1 => '']); $weights[] = ['criterion' => $c, 'weight' => $v]; }
+        $people = function (array $rows): array {
+            $out = [];
+            foreach ($rows as $r) {
+                $note = preg_match('~\(([^)]*)\)~', $r, $m) ? $m[1] : '';
+                $li = preg_match('~https?://\S*linkedin\.com/in/\S+~i', $r, $l) ? $l[0] : '';
+                $out[] = ['name' => trim((string) preg_replace(['~\([^)]*\)~', '~https?://\S+~'], '', $r)), 'linkedin' => $li, 'note' => $note];
+            }
+            return $out;
+        };
+        $eng = strtolower($line('Engagement'));
+        $target = $line('Target');
+        return ['title' => $line('Title'), 'company' => $line('Client') ?: $line('Company'), 'location' => $line('Location'), 'officeAddress' => $line('Address'),
+            'engagement' => str_contains($eng, 'freelance') ? 'freelance' : (str_contains($eng, 'perm') ? 'permanent' : 'unknown'),
+            'target' => preg_match('~\d+~', $target, $tm) ? (int) $tm[0] : null, 'mustHaves' => $must, 'niceToHaves' => $all('Nice'), 'languages' => [],
+            'seniority' => '', 'weights' => $weights, 'include' => $people($all('Include')), 'exclude' => $people($all('Exclude'))];
     }
 
     /** Candidate Sourcing scores: must-haves met when their text is in the profile; years from the job dates. Never more than the profile shows. */
