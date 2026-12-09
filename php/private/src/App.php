@@ -365,6 +365,11 @@ final class App
                     $this->limiter()->hit($user['email'], 'linkedin');
                     return $this->sourcing($user['email'])->startLinkedIn(self::str($body['id'] ?? '', 40));
                 })(),
+                'sourcing/delete' => (function () use ($body, $user) {
+                    if (($body['confirm'] ?? false) !== true) throw new ValidationError('Confirm the delete first.');
+                    $this->limiter()->hit($user['email'], 'delete');
+                    return $this->sourcing($user['email'])->deleteSearch(self::str($body['id'] ?? '', 40), ($body['keepKnown'] ?? false) === true);
+                })(),
                 'sourcing/publish' => ['file' => $this->sourcing($user['email'])->publish(self::str($body['id'] ?? '', 40))],
                 'sourcing/settings' => ['settings' => $this->sourcing($user['email'])->saveSettings($body)],
                 'approve' => $s->approve($row, $job, $user),

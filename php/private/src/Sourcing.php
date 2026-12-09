@@ -228,6 +228,7 @@ final class SourcingStore
             clearstatcache(true, $file);
             $s = JsonStore::read($file, null);
             if (is_array($s)) return $s;
+            if (is_file($this->deletedMark($file))) throw new NotFoundError(self::GONE); // deleted on purpose: no retries
             if ($try >= self::READ_TRIES) {
                 clearstatcache(true, $file);
                 if (is_file($file)) throw new AppError(503, 'SEARCH_BUSY', 'The search could not be read just now. Try again in a moment.');
@@ -293,11 +294,49 @@ final class SourcingStore
             'counts' => self::counts($s), 'file' => ['name' => $s['file']['name'] ?? null, 'url' => $s['file']['url'] ?? null],
             'research' => !empty($s['research']['waiting']) && in_array($s['status'], ['running', 'linkedin'], true), 'contract' => $s['contract'],
             'needed' => (int) ($s['needed'] ?? 0), 'label' => Sourcing::label($s), 'progress' => Sourcing::progress($s)['text']];
-        JsonStore::update($this->dir . '/index.json', [], function ($d) use ($row) {
+        $mark = $this->deletedMark($this->file($s['id']));
+        JsonStore::update($this->dir . '/index.json', [], function ($d) use ($row, $mark) {
             $d = is_array($d) ? $d : [];
-            $d[$row['id']] = $row;
+            if (is_file($mark)) unset($d[$row['id']]); // deleted while this request was saving it: the row stays gone
+            else $d[$row['id']] = $row;
             return $d;
         });
+    }
+
+    /** Marker left by "Delete search" (no data in it): a save that raced the delete never brings the dashboard row back. */
+    private function deletedMark(string $file): string
+    {
+        return substr($file, 0, -5) . '.deleted';
+    }
+
+    /**
+     * "Delete search": under the search's own lock, $before runs first (it refuses, or keeps people as known) and the file is
+     * removed; then its dashboard row (under the index lock) and its lock files. The SharePoint Excel file is never touched.
+     */
+    public function delete(string $id, callable $before): array
+    {
+        $file = $this->file($id);
+        $s = JsonStore::locked($file . '.lock', function () use ($file, $before) {
+            $s = self::upgrade($this->readRetry($file));
+            $before($s);
+            touch($this->deletedMark($file));
+            if (!@unlink($file)) {
+                clearstatcache(true, $file);
+                if (is_file($file)) {
+                    @unlink($this->deletedMark($file));
+                    throw new AppError(503, 'SEARCH_BUSY', 'The search could not be deleted just now. Try again in a moment.');
+                }
+            }
+            return $s;
+        });
+        JsonStore::update($this->dir . '/index.json', [], function ($d) use ($id) {
+            $d = is_array($d) ? $d : [];
+            unset($d[$id]);
+            return $d;
+        });
+        @unlink($file . '.lock');
+        foreach (glob($this->dir . '/' . $id . '.*.approve.lock') ?: [] as $f) @unlink($f);
+        return $s;
     }
 
     /** Dashboard rows, newest first. Searches older than 12 months are deleted (files and rows). */
@@ -1007,6 +1046,11 @@ TXT;
                 }
                 $why = 'Already found in search ' . trim(($o['brief']['title'] ?? '') . ' – ' . ($o['brief']['company'] ?? ''), ' –') . ' on ' . substr((string) $o['createdAt'], 0, 10);
                 foreach ($o['candidates'] as $c) $add($c, $why, 'earlier');
+            }
+            // people of deleted searches that were kept as "already known" for this Atlas job (tick box on Delete search)
+            foreach ($this->keptKnown((string) $s['project']['id'])['people'] as $p) {
+                if (strcmp((string) ($p['createdAt'] ?? ''), (string) $s['createdAt']) >= 0) continue;
+                $add($p, 'Already found in deleted search ' . ($p['search'] ?? '') . ' on ' . substr((string) ($p['createdAt'] ?? ''), 0, 10), 'earlier');
             }
         }
         $k['built'] = true;
@@ -1819,6 +1863,77 @@ TXT;
         return $this->store->dir . '/../' . $name;
     }
 
+    // ------------------------------------------------------------------ Delete search
+
+    public const KEPT_MAX = 5000;
+
+    /** The small per-Atlas-job list of people kept from deleted searches: name, company, LinkedIn URL, Atlas id, hashed emails. */
+    private function keptFile(string $projectId): string
+    {
+        return $this->store->dir . '/known-' . substr(hash('sha256', $projectId), 0, 24) . '.json';
+    }
+
+    public function keptKnown(string $projectId): array
+    {
+        $d = $projectId === '' ? null : JsonStore::read($this->keptFile($projectId), null);
+        return is_array($d) && is_array($d['people'] ?? null) ? $d : ['project' => $projectId, 'people' => []];
+    }
+
+    /**
+     * "Delete search": removes the search (its shortlist, reserve, excluded list and notes) from Signal Desk. Refused while a step
+     * runs or LinkedIn research is in progress on it. People approved to Atlas stay in Atlas; the Excel file in SharePoint stays.
+     * $keepKnown: keep its people as "already known" for the same Atlas job (default off, so a test search blocks nobody).
+     */
+    public function deleteSearch(string $id, bool $keepKnown): array
+    {
+        $this->store->file($id);
+        if (!$this->store->exists($id)) throw new NotFoundError(SourcingStore::GONE);
+        $lock = $this->store->dir . '/' . $id . '.step.lock';
+        $fh = fopen($lock, 'c');
+        if (!$fh) throw new \RuntimeException('Cannot open lock');
+        $kept = 0;
+        try {
+            if (!flock($fh, LOCK_EX | LOCK_NB)) throw new AppError(409, 'SEARCH_RUNNING', 'This search is running a step right now. Stop or wait for the LinkedIn run first, then try again.');
+            $s = $this->store->delete($id, function (array $s) use ($keepKnown, &$kept) {
+                if ($this->linkedinState($s)['state'] === 'running') throw new AppError(409, 'LINKEDIN_RUNNING', 'LinkedIn research is in progress on this search. Stop or wait for the LinkedIn run first.');
+                if ($keepKnown && $s['project']) $kept = $this->keepKnown($s);
+            });
+        } finally {
+            flock($fh, LOCK_UN);
+            fclose($fh);
+        }
+        @unlink($lock);
+        // a finished LinkedIn run that pointed at this search no longer does
+        JsonStore::update($this->sfile(self::RUN_FILE), null, function ($r) use ($id) {
+            if (is_array($r) && ($r['search'] ?? '') === $id) $r['search'] = null;
+            return $r;
+        });
+        Audit::event('sourcing_delete', ['user' => $this->user, 'search' => $id, 'keepKnown' => $keepKnown && $s['project'] !== null, 'kept' => $kept]);
+        $name = trim(($s['brief']['title'] ?? '') . ' – ' . ($s['brief']['company'] ?? ''), ' –');
+        return ['deleted' => $id, 'kept' => $kept, 'message' => "Deleted '$name' (" . substr((string) $s['createdAt'], 0, 10) . ')'
+            . ($kept ? ": $kept people kept as \"already known\" for this Atlas job." : '.')];
+    }
+
+    /** Adds every person of the search (any status) to the Atlas job's kept list: identifiers only, emails hashed. */
+    private function keepKnown(array $s): int
+    {
+        $pid = (string) $s['project']['id'];
+        $search = trim(($s['brief']['title'] ?? '') . ' – ' . ($s['brief']['company'] ?? ''), ' –');
+        $rows = [];
+        foreach ($s['candidates'] as $c) {
+            $em = array_values(array_unique(array_filter(array_merge($c['emailKeys'] ?? [], ($c['email'] ?? '') !== '' ? [SourcingRules::emailKey((string) $c['email'])] : []))));
+            $rows[] = ['name' => (string) ($c['name'] ?? ''), 'company' => (string) ($c['company'] ?? ''), 'linkedin' => SourcingRules::linkedinUrl((string) ($c['linkedin'] ?? '')),
+                'atlasId' => (string) ($c['atlasId'] ?? ''), 'emailKeys' => $em, 'search' => $search, 'searchId' => $s['id'], 'createdAt' => $s['createdAt']];
+        }
+        JsonStore::update($this->keptFile($pid), null, function ($d) use ($pid, $rows, $s) {
+            $d = is_array($d) && is_array($d['people'] ?? null) ? $d : ['project' => $pid, 'people' => []];
+            $d['people'] = array_values(array_filter($d['people'], fn ($p) => ($p['searchId'] ?? '') !== $s['id'])); // a retried delete never doubles them
+            $d['people'] = array_slice(array_merge($d['people'], $rows), -self::KEPT_MAX);
+            return $d;
+        });
+        return count($rows);
+    }
+
     /** JP's switch "Waiting for LinkedIn research": off = the search is done without LinkedIn (unverified people stay "Not verified"). */
     public function setResearch(string $id, bool $waiting): array
     {
@@ -2572,8 +2687,8 @@ final class LinkedInTask
 /** Per-user hourly limits for the costly sourcing actions (timestamps only, storage/sourcing-limits.json). */
 final class SourcingLimiter
 {
-    public const LIMITS = ['brief' => 30, 'approve' => 60, 'research' => 120, 'verify' => 150, 'linkedin' => 10, 'bulk' => 60];
-    private const WHAT = ['brief' => 'job ads read', 'approve' => 'approvals', 'research' => 'LinkedIn people added', 'verify' => 'LinkedIn checks', 'linkedin' => 'LinkedIn task starts', 'bulk' => 'bulk saves'];
+    public const LIMITS = ['brief' => 30, 'approve' => 60, 'research' => 120, 'verify' => 150, 'linkedin' => 10, 'bulk' => 60, 'delete' => 30];
+    private const WHAT = ['brief' => 'job ads read', 'approve' => 'approvals', 'research' => 'LinkedIn people added', 'verify' => 'LinkedIn checks', 'linkedin' => 'LinkedIn task starts', 'bulk' => 'bulk saves', 'delete' => 'searches deleted'];
     /** @var callable(): int */
     public $now;
 

@@ -516,7 +516,7 @@ button.sd-o-action:hover { background: #33224f; }
 .sd-k-send:disabled { opacity: 0.6; }
 
 /* confirm dialog (before anything is sent to a lead) */
-.sd-k-dialog { box-sizing: border-box; width: min(460px, calc(100vw - 32px)); padding: 20px; border-radius: 16px; border: 1px solid var(--sd-accent); background: var(--sd-card);
+.sd-k-dialog { box-sizing: border-box; margin: auto; width: min(460px, calc(100vw - 32px)); padding: 20px; border-radius: 16px; border: 1px solid var(--sd-accent); background: var(--sd-card);
   color: var(--sd-text); font-family: Inter, system-ui, sans-serif; line-height: normal; }
 .sd-k-dialog::backdrop { background: rgb(10 6 18 / 0.7); }
 .sd-k-dialog-text { margin: 0; font-size: 14px; color: var(--sd-muted); }
