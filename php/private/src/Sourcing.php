@@ -978,7 +978,7 @@ TXT;
             'title' => mb_substr(trim((string) ($f['title'] ?? '')), 0, 200), 'headline' => mb_substr(trim((string) ($f['headline'] ?? '')), 0, 300),
             'location' => mb_substr(trim((string) ($f['location'] ?? '')), 0, 150), 'country' => (string) ($f['country'] ?? ''), 'profile' => mb_substr((string) ($f['profile'] ?? ''), 0, 6000),
             'research' => $f['research'] ?? null, 'distanceKm' => null, 'region' => null, 'employment' => 'unclear', 'employmentNote' => '', 'score' => null, 'reason' => '',
-            'skills' => [], 'years' => null, 'dutch' => null, 'french' => null, 'english' => null, 'mustHaves' => [], 'flags' => [], 'status' => 'pending', 'ruled' => false,
+            'skills' => [], 'years' => null, 'years_experience' => is_int($f['years_experience'] ?? null) ? $f['years_experience'] : null, 'dutch' => null, 'french' => null, 'english' => null, 'mustHaves' => [], 'flags' => [], 'status' => 'pending', 'ruled' => false,
             'gate' => null, 'why' => '', 'push' => null, 'email' => null, 'phone' => null, 'addedBy' => $f['addedBy'] ?? null,
             'emailKeys' => array_values(array_unique(array_map([SourcingRules::class, 'emailKey'], array_filter((array) ($f['emails'] ?? []))))),
             'li' => $f['li'] ?? null, 'changes' => [], 'history' => [], 'live' => null, 'known' => false, 'ai' => null];
@@ -1710,7 +1710,7 @@ TXT;
         foreach ($cands as $c) {
             $out[] = ['id' => $c['id'], 'source' => $c['sources'] ?? [$c['source']], 'name' => $c['name'], 'company' => $c['company'], 'title' => $c['title'], 'linkedin' => $c['linkedin'],
                 'location' => $c['location'], 'distanceKm' => $c['distanceKm'], 'score' => $c['score'], 'reason' => $c['reason'], 'skills' => $c['skills'],
-                'years' => $c['years'], 'dutch' => $c['dutch'] ?? null, 'french' => $c['french'] ?? null, 'english' => $c['english'] ?? null, 'languages' => self::languageSummary($c),
+                'years' => $c['years'], 'yearsTotal' => self::totalYears($c, ($this->now)()), 'dutch' => $c['dutch'] ?? null, 'french' => $c['french'] ?? null, 'english' => $c['english'] ?? null, 'languages' => self::languageSummary($c),
                 'atlasLinked' => ($c['atlasId'] ?? '') !== '', 'inAtlas' => '', 'cvOnFile' => '',
                 'employment' => SourcingRules::EMPLOYMENT_LABELS[$c['employment']] ?? 'Unclear', 'flags' => $c['flags'], 'mustHaves' => $c['mustHaves'], 'status' => $c['status'],
                 'why' => $c['why'], 'phone' => $c['status'] === 'approved' ? $c['phone'] : null, 'email' => $c['status'] === 'approved' ? $c['email'] : null,
@@ -2544,6 +2544,7 @@ TXT;
             'Employment type (as entered): ' . $employment, 'Skills: ' . $f('skills', 1000), 'Notes: ' . $f('notes', 2000)];
         $c = self::candidate(['source' => 'linkedin', 'name' => $name, 'linkedin' => $li, 'company' => $f('company', 150), 'title' => $f('title', 200),
             'headline' => $employment, 'location' => $f('location', 150), 'profile' => implode("\n", array_filter($lines, fn ($l) => !str_ends_with($l, ': '))),
+            'years_experience' => is_int($in['years_experience'] ?? null) ? $in['years_experience'] : null,
             'addedBy' => $this->user, 'research' => ['years' => $f('years', 20), 'dutch' => $f('dutch', 300), 'employment' => $employment, 'skills' => $f('skills', 1000), 'notes' => $f('notes', 2000)],
             'li' => ['status' => 'verified', 'at' => gmdate('c', ($this->now)()), 'by' => $this->user]]);
         $this->assertBudget();
@@ -2585,6 +2586,46 @@ TXT;
     }
 
     /** A text field of a bulk row (lists joined with ", "; numbers as text). */
+    /** A whole number of years from a Bulk row (default: years_experience = total career years); null when not given. */
+    private static function bulkYears(array $r, string ...$keys): ?int
+    {
+        $keys = $keys ?: ['years_experience', 'yearsExperience'];
+        foreach ($keys as $k) {
+            if (!array_key_exists($k, $r) || $r[$k] === null || $r[$k] === '') continue;
+            $v = $r[$k];
+            if (is_string($v) && preg_match('~^\s*(\d{1,2})\s*(\+|yrs?|years?|jaar|ans)?\s*$~i', $v, $m)) $v = (int) $m[1];
+            if (is_float($v) && $v == floor($v)) $v = (int) $v;
+            if (!is_int($v) || $v < 0 || $v > 60) throw new ValidationError("$keys[0] must be a whole number of years (0 to 60).");
+            return $v;
+        }
+        return null;
+    }
+
+    /**
+     * Total years of professional experience for the Years column: years_experience when given; else from the earliest job start
+     * date on the profile / LinkedIn check (whole years until today); else the relevant years; else null ("–").
+     */
+    public static function totalYears(array $c, int $now): ?int
+    {
+        if (is_int($c['years_experience'] ?? null)) return $c['years_experience'];
+        $starts = [];
+        if (preg_match_all('~^(?:Job|Earlier record[^:\n]*):[^\n]*?\((19[5-9]\d|20\d\d)(?:-(\d{1,2}))?\s*[–-]~mu', (string) ($c['profile'] ?? ''), $m, PREG_SET_ORDER)) {
+            foreach ($m as $x) $starts[] = [(int) $x[1], max(1, min(12, (int) ($x[2] ?? 0) ?: 1))];
+        }
+        foreach ([$c['live']['start'] ?? '', ...array_map(fn ($h) => $h['start'] ?? '', $c['history'] ?? [])] as $s) {
+            if (preg_match('~^(19[5-9]\d|20\d\d)(?:-(\d{1,2}))?~', (string) $s, $x)) $starts[] = [(int) $x[1], max(1, min(12, (int) ($x[2] ?? 0) ?: 1))];
+        }
+        $yNow = (int) gmdate('Y', $now);
+        $mNow = (int) gmdate('n', $now);
+        $best = null;
+        foreach ($starts as [$y, $mo]) {
+            $years = $yNow - $y - ($mNow < $mo ? 1 : 0);
+            if ($years >= 0 && $years <= 60 && ($best === null || $years > $best)) $best = $years;
+        }
+        if ($best !== null) return $best;
+        return is_int($c['years'] ?? null) ? $c['years'] : null;
+    }
+
     private static function bulkStr(array $r, string $k): string
     {
         $v = $r[$k] ?? '';
@@ -2636,6 +2677,7 @@ TXT;
                     'start' => self::bulkStr($r, 'startDate'), 'location' => self::bulkStr($r, 'city'), 'employment' => $emp === 'employee' ? 'permanent' : $emp,
                     'years' => self::bulkStr($r, 'relevantYears'), 'dutch' => self::bulkStr($r, 'dutchEvidence'), 'french' => self::bulkStr($r, 'frenchEvidence'),
                     'skills' => self::bulkStr($r, 'skills'), 'notes' => self::bulkStr($r, 'notes'), 'notFound' => ($r['profileNotFound'] ?? false) === true,
+                    'years_experience' => self::bulkYears($r),
                     'mustHaves' => $r['mustHaves'] ?? []];
                 $msg = $this->verifyOne($id, $c['id'], $in);
                 $results[] = ['row' => $i + 1, 'who' => $c['name'], 'ok' => true, 'message' => 'Saved – ' . $msg];
@@ -2667,6 +2709,7 @@ TXT;
                 $r = self::bulkRow($r);
                 $in = ['name' => self::bulkStr($r, 'name'), 'linkedin' => self::bulkStr($r, 'linkedinUrl'), 'company' => self::bulkStr($r, 'currentCompany'),
                     'title' => self::bulkStr($r, 'currentTitle'), 'location' => self::bulkStr($r, 'city'), 'years' => self::bulkStr($r, 'relevantYears'),
+                    'years_experience' => self::bulkYears($r),
                     'dutch' => self::bulkStr($r, 'dutchEvidence'), 'french' => self::bulkStr($r, 'frenchEvidence'), 'employment' => self::bulkStr($r, 'employmentType'),
                     'skills' => self::bulkStr($r, 'skills'), 'notes' => self::bulkStr($r, 'notes')];
                 [$name, $li] = $this->addOne($id, $in);
@@ -2762,6 +2805,8 @@ TXT;
         $c['skills'] = $skills;
         $c['employment'] = $emp;
         $c['employmentNote'] = mb_substr(self::bulkAny($r, 'freelance_evidence', 'freelanceEvidence', 'employment_evidence'), 0, 300);
+        $c['years_experience'] = self::bulkYears($r);
+        $c['years'] = self::bulkYears($r, 'relevant_years', 'relevantYears');
         $c['french'] = mb_substr(self::bulkAny($r, 'french'), 0, 120) ?: null;
         $c['english'] = mb_substr(self::bulkAny($r, 'english'), 0, 120) ?: null;
         $c['phone'] = $phone !== '' ? $phone : null;
@@ -2905,7 +2950,7 @@ TXT;
         $this->assertBudget();
         $now = gmdate('c', ($this->now)());
         $rescore = false;
-        $this->store->update($id, function ($s) use ($cid, $f, $notFound, $li, $emp, $years, $now, $mhIn, &$rescore) {
+        $this->store->update($id, function ($s) use ($cid, $f, $notFound, $li, $emp, $years, $now, $mhIn, $in, &$rescore) {
             $this->researchable($s);
             $i = $this->candidateIndex($s, $cid);
             $c = &$s['candidates'][$i];
@@ -2954,6 +2999,7 @@ TXT;
             foreach ($live as $k => $v) $block[] = ($v === 'confirmed' ? 'Must-have confirmed on LinkedIn: ' : 'Must-have not on the LinkedIn profile: ') . $k;
             $older = (string) preg_replace('~^Current:~m', 'Earlier record, current then:', (string) $c['profile']);
             $c['profile'] = mb_substr(implode("\n", array_filter($block, fn ($l) => !str_ends_with($l, ': '))) . "\n--- older data (Atlas / Prospeo) ---\n" . $older, 0, 6000);
+            if (is_int($in['years_experience'] ?? null)) $c['years_experience'] = $in['years_experience'];
             $c['live'] = ['employment' => $emp === 'permanent' ? 'employee' : ($emp === 'freelance' ? 'freelance' : 'unclear'), 'years' => $years !== '' ? (int) $years : null,
                 'start' => $f('start', 20), 'mustHaves' => $live];
             $name = $c['name'];
@@ -3076,23 +3122,25 @@ TXT;
         return mb_substr($name, 0, 150) . '.xlsx';
     }
 
-    public const COLUMNS = ['Name', 'Current company', 'Title', 'Skills for this job', 'Years exp.', 'Location', 'Distance to office (km)', 'Dutch', 'Employment type', 'Phone', 'LinkedIn',
+    public const COLUMNS = ['Name', 'Current company', 'Title', 'Skills for this job', 'Years exp.', 'Years of experience (total)', 'Location', 'Distance to office (km)', 'Dutch', 'Employment type', 'Phone', 'LinkedIn',
         'Flags', 'LinkedIn status', 'Changes found', 'Score'];
 
     private static function row(array $c): array
     {
-        return [$c['name'], $c['company'], $c['title'], implode(', ', $c['skills']), $c['years'] ?? 'Unverified', $c['location'], $c['distanceKm'] ?? '',
+        return [$c['name'], $c['company'], $c['title'], implode(', ', $c['skills']), $c['years'] ?? 'Unverified', $c['yearsTotal'] ?? '', $c['location'], $c['distanceKm'] ?? '',
             $c['dutch'] ?? 'Unknown', $c['employment'], $c['status'] === 'approved' ? (string) ($c['phone'] ?? '') : '', $c['linkedin'],
             implode('; ', $c['flags']) . ($c['status'] === 'approved' ? ($c['flags'] ? '; ' : '') . 'In Atlas' : ''), $c['linkedinStatus'], implode('; ', $c['changes']),
             $c['score'] ?? 'Not scored'];
     }
 
-    public const CHAT_COLUMNS = ['Score', 'Score breakdown', 'Name', 'Title', 'Company', 'Location', 'Distance to office (km)', 'Employment type', 'Employment evidence',
+    public const CHAT_COLUMNS = ['Score', 'Score breakdown', 'Name', 'Title', 'Company', 'Location', 'Distance to office (km)', 'Years of experience (total)', 'Relevant years',
+        'Employment type', 'Employment evidence',
         'Phone', 'Phone verified', 'Email', 'French', 'English', 'Skills', 'In Atlas', 'CV on file', 'Gaps', 'LinkedIn', 'Notes', 'Not ready because'];
 
     private static function chatRow(array $c): array
     {
-        return [$c['score'] ?? '', $c['breakdown'], $c['name'], $c['title'], $c['company'], $c['location'], $c['distanceKm'] ?? '', $c['employmentType'], $c['employmentEvidence'],
+        return [$c['score'] ?? '', $c['breakdown'], $c['name'], $c['title'], $c['company'], $c['location'], $c['distanceKm'] ?? '', $c['yearsTotal'] ?? '', $c['years'] ?? '',
+            $c['employmentType'], $c['employmentEvidence'],
             (string) ($c['phone'] ?? ''), $c['phoneVerified'], (string) ($c['email'] ?? ''), $c['french'] ?? '', $c['english'] ?? '', implode('; ', $c['skills']), $c['inAtlas'],
             $c['cvOnFile'], $c['gaps'], $c['linkedin'], $c['notes'], implode('; ', $c['notReady'])];
     }

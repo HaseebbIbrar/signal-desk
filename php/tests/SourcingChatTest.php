@@ -357,11 +357,75 @@ test('sourcing candidate table (app.js): Actions first, LinkedIn as an icon next
     $js = (string) file_get_contents(__DIR__ . '/../public/assets/app.js');
     ok((bool) preg_match('~function candTable\(s, rows, chat\) \{\s*var cols = (\[.*?\]);~s', $js, $m), 'candTable columns');
     preg_match_all('~\["(\w+)", "([^"]+)"\]~', $m[1], $cols);
-    eq(['Actions', 'Score', 'Name', 'Current title', 'Current company', 'Location', 'Employment type', 'Languages', 'Years exp.', 'LinkedIn status / flags'], $cols[2]);
+    eq(['Actions', 'Score', 'Name', 'Current title', 'Current company', 'Location', 'Employment type', 'Languages', 'Years exp.'], $cols[2], 'no Flags / LinkedIn status column');
     eq([1, 1], [substr_count($js, 'candTable(s, rows, false)'), substr_count($js, 'candTable(s, rows, true)')], 'both kinds of search use it');
     preg_match('~function candTable\(.*?\n    \}\n~s', $js, $fn);
-    foreach (['c.phone', 'c.email', 'c.skills', 'c.gaps', 'c.french', 'c.english', 'c.dutch'] as $no) ok(!str_contains($fn[0], $no), "the table does not show $no");
+    foreach (['c.phone', 'c.email', 'c.skills', 'c.gaps', 'c.french', 'c.english', 'c.dutch', 'c.flags', 'c.changes', 'c.linkedinStatus', 'Unverified'] as $no) ok(!str_contains($fn[0], $no), "the table does not show $no");
+    ok(str_contains($fn[0], 'c.yearsTotal + " yrs"') && str_contains($fn[0], 'c.years + " relevant"'), 'Years: "12 yrs" / "7 relevant"');
     ok(str_contains($fn[0], 'class: "sd-s-li"') && str_contains($fn[0], 'target: "_blank"'), 'LinkedIn icon next to the name, new tab');
     $css = (string) file_get_contents(__DIR__ . '/../public/assets/extra.css');
     ok(str_contains($css, '.sd-s-cands th:nth-child(-n+3), .sd-s-cands td:nth-child(-n+3) { position: sticky;'), 'Actions, Score, Name sticky');
+});
+
+test('sourcing Years exp.: years_experience given wins; else from the earliest job start (whole years until today); else the relevant years; else none', function () {
+    $now = gmmktime(12, 0, 0, 12, 10, 2026);
+    eq(14, Sourcing::totalYears(['years_experience' => 14, 'years' => 6, 'profile' => "Job: A at B (2001 – now)"], $now), 'given wins');
+    eq(11, Sourcing::totalYears(['profile' => "Current: Data Engineer at Acme NV\nJob: Data Engineer at Acme NV (2015 – now)\nJob: Intern at X (2016 – 2017)", 'years' => 6], $now), 'earliest start 2015');
+    eq(8, Sourcing::totalYears(['profile' => "Job: Consultant at Y (2018-03 – 2021-12)\nJob: Lead at Z (2022-01 – now)"], $now), 'Atlas dates YYYY-MM');
+    eq(6, Sourcing::totalYears(['profile' => "Job: Dev at Q (2019-12 – now)"], gmmktime(0, 0, 0, 11, 1, 2026)), 'Dec 2019 to Nov 2026 = 6 whole years');
+    eq(9, Sourcing::totalYears(['profile' => "Earlier record, current then: X\nJob: Analyst at W (2017 – 2020)", 'live' => ['start' => '2021-05']], $now), 'older data kept after a LinkedIn check');
+    eq(5, Sourcing::totalYears(['profile' => 'Current: X', 'live' => ['start' => '2021-05']], $now), 'LinkedIn check start date');
+    eq(6, Sourcing::totalYears(['profile' => 'Skills: Python (2015 certificate)', 'years' => 6], $now), 'no job dates: the relevant years');
+    eq(null, Sourcing::totalYears(['profile' => 'Current: X'], $now), 'nothing known: "–"');
+    eq(null, Sourcing::totalYears(['profile' => "Job: X at Y (2031 – now)"], $now), 'a future date is ignored');
+});
+
+test('sourcing Years exp.: Bulk add / Bulk verify / chat Bulk add accept years_experience (relevantYears as before); page shows total + relevant; Excel has both', function () {
+    [$s] = t_src();
+    $s->now = fn () => gmmktime(12, 0, 0, 12, 10, 2026);
+    $id = t_src_run($s);
+    $v = $s->view($id);
+    $alice = t_src_by($v, 'Alice Janssens');
+    eq(11, $alice['yearsTotal'], 'from the Prospeo job dates (2015)');
+    // Bulk verify: years_experience stored, relevantYears still accepted
+    $r = $s->verifyBulk($id, json_encode([['personId' => $alice['id'], 'currentTitle' => 'Data Engineer', 'currentCompany' => 'Acme NV', 'relevantYears' => 7, 'years_experience' => 12],
+        ['personId' => $alice['id'], 'currentTitle' => 'Data Engineer', 'currentCompany' => 'Acme NV', 'years_experience' => 'lots']]));
+    eq(true, $r['results'][0]['ok'], json_encode($r['results'][0]));
+    eq('years_experience must be a whole number of years (0 to 60).', $r['results'][1]['message']);
+    eq(12, t_src_raw($s, $id, 'Alice Janssens')['years_experience']);
+    $a = t_src_by($s->view($id), 'Alice Janssens');
+    eq([12, 7], [$a['yearsTotal'], $a['years']], '"12 yrs" / "7 relevant"');
+    // Bulk add (automatic search): years_experience + relevantYears
+    [$s2] = t_src();
+    $id2 = t_bulk_run($s2, 60);
+    $r2 = $s2->addBulk($id2, json_encode([['name' => 'Yara Years', 'linkedinUrl' => 'https://www.linkedin.com/in/yara-years', 'currentTitle' => 'Data Engineer',
+        'currentCompany' => 'Y NV', 'city' => 'Gent, Belgium', 'relevantYears' => 5, 'years_experience' => '15 yrs'],
+        ['name' => 'Bad Years', 'linkedinUrl' => 'https://www.linkedin.com/in/bad-years', 'years_experience' => 99]]));
+    eq(true, $r2['results'][0]['ok'], json_encode($r2['results'][0]));
+    eq(false, $r2['results'][1]['ok']);
+    eq(15, t_src_raw($s2, $id2, 'Yara Years')['years_experience']);
+    eq(15, t_src_by($s2->view($id2), 'Yara Years')['yearsTotal']);
+    // Claude chat: years_experience + relevant_years; missing = from nothing = null ("–")
+    [$s3] = t_src();
+    $id3 = $s3->createChat(t_chat_text(), ['needed' => 5])['search']['id'];
+    $s3->addBulk($id3, json_encode([t_chat_row('Anna', 'Top', 92, ['years_experience' => 12, 'relevant_years' => 7]), t_chat_row('Ben', 'Two', 80)]));
+    $v3 = $s3->view($id3);
+    eq([12, 7], [t_src_by($v3, 'Anna Top')['yearsTotal'], t_src_by($v3, 'Anna Top')['years']]);
+    eq([null, null], [t_src_by($v3, 'Ben Two')['yearsTotal'], t_src_by($v3, 'Ben Two')['years']]);
+    $bad = $s3->addBulk($id3, json_encode([t_chat_row('Cid', 'Bad', 70, ['years_experience' => -2])]));
+    eq('years_experience must be a whole number of years (0 to 60).', $bad['results'][0]['message']);
+    // Excel: the total in Candidates and Ready for JP (both kinds); flags kept
+    $x = $s3->excel($id3)['bytes'];
+    ok(str_contains($x, 'Years of experience (total)') && str_contains($x, 'Relevant years'), 'chat Excel: total + relevant');
+    $x1 = $s->excel($id)['bytes'];
+    ok(str_contains($x1, 'Years of experience (total)') && str_contains($x1, 'Flags') && str_contains($x1, 'LinkedIn status'), 'auto Excel: total, flags and LinkedIn status kept');
+    // the flags are still in the data (Ready for JP and the Excluded / Held back tabs use them)
+    ok(array_key_exists('flags', $a) && array_key_exists('linkedinStatus', $a), 'flags still in the page data for the rules and tabs');
+});
+
+test('sourcing Years exp.: the Bulk format texts name years_experience', function () {
+    $js = (string) file_get_contents(__DIR__ . '/../public/assets/app.js');
+    preg_match('~function bulkFormat\(s, kind\) \{.*?\n    \}\n~s', $js, $fn);
+    eq(3, substr_count($fn[0], '"  years_experience'), 'chat, verify and add format texts');
+    eq(3, substr_count($fn[0], 'years_experience: '), 'and in the three examples');
 });

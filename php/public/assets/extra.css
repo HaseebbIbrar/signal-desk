@@ -615,22 +615,23 @@ button.sd-o-action:hover { background: #33224f; }
 .sd-s-brieftext { max-height: 480px; }
 .sd-s-score[title] { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
 
-/* Candidate Sourcing: the candidate table (Ready for JP / All shortlisted / Reserve). Fits the page at 1366 px; below ~1270 px it
+/* Candidate Sourcing: the candidate table (Ready for JP / All shortlisted / Reserve). Fits the page at 1366 px; below ~1090 px it
    scrolls sideways with Actions, Score and Name kept in place (sticky) so Approve and the LinkedIn link stay visible. */
-.sd-s-cands { table-layout: fixed; width: 100%; min-width: 1200px; font-size: 13px; border-collapse: separate; border-spacing: 0; }
+.sd-s-cands { table-layout: fixed; width: 100%; min-width: 1020px; font-size: 13px; border-collapse: separate; border-spacing: 0; }
 .sd-s-cands th, .sd-s-cands td { padding: 8px 6px; vertical-align: top; text-align: left; overflow-wrap: break-word; word-break: normal; hyphens: auto; }
 .sd-s-cands thead th { font-size: 11px; line-height: 1.3; }
 .sd-s-cands tbody td { border-top: 1px solid var(--sd-divider); }
 .sd-s-cands tbody tr { border-top: 0; }
 .sd-s-c-act { width: 7rem; }
 .sd-s-c-score { width: 3.9rem; }
-.sd-s-c-name { width: 11.25rem; }
-.sd-s-c-title { width: 13%; }
-.sd-s-c-co { width: 11%; }
+.sd-s-c-name { width: 13rem; }
+.sd-s-c-title { width: 15%; }
+.sd-s-c-co { width: 11.5%; }
 .sd-s-c-loc { width: 8.5%; }
-.sd-s-c-emp { width: 9%; }
+.sd-s-c-emp { width: 8.5%; }
 .sd-s-c-lang { width: 10.5%; }
-.sd-s-c-yrs { width: 5rem; }
+.sd-s-c-yrs { width: 5.5rem; }
+.sd-s-yrs { font-weight: 600; white-space: nowrap; }
 .sd-s-cands th:nth-child(-n+3), .sd-s-cands td:nth-child(-n+3) { position: sticky; z-index: 1; background: var(--sd-card); }
 .sd-s-cands th:nth-child(1), .sd-s-cands td:nth-child(1) { left: 0; }
 .sd-s-cands th:nth-child(2), .sd-s-cands td:nth-child(2) { left: 7rem; }
