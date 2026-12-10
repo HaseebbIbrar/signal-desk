@@ -968,7 +968,7 @@
     // separate language columns stay in the search file and the Excel. Fits 1366 px; on a narrower screen Actions, Score and Name stay put.
     function candTable(s, rows, chat) {
       var cols = [["act", "Actions"], ["score", "Score"], ["name", "Name"], ["title", "Current title"], ["co", "Current company"], ["loc", "Location"],
-        ["emp", "Employment type"], ["lang", "Languages"], ["yrs", "Years exp."], ["flags", "LinkedIn status / flags"]];
+        ["emp", "Employment type"], ["lang", "Languages"], ["yrs", "Years exp."]];
       var sub = function (text, cls) { return text ? h("span", { class: "sd-s-sub" + (cls ? " " + cls : ""), text: text }) : null; };
       return h("div", { class: "sd-card sd-o-scroll sd-s-candwrap" }, h("table", { class: "sd-o-table sd-s-cands", id: "cand-results", "data-kind": chat ? "chat" : "auto" },
         h("colgroup", null, cols.map(function (c) { return h("col", { class: "sd-s-c-" + c[0] }); })),
@@ -983,8 +983,6 @@
               p.state === "error" ? sub(p.error, "sd-s-err") : null);
           var hover = chat ? c.breakdown : c.reason;
           var missing = chat && c.status === "shortlist" && c.notReady && c.notReady.length ? "Not ready: " + c.notReady.join("; ") : "";
-          var flags = (chat ? [] : (c.changes || [])).concat(c.flags || []);
-          var status = chat ? "" : c.linkedinStatus;
           return h("tr", { "data-candidate": c.id },
             h("td", { class: "sd-left" }, actions),
             h("td", { class: "sd-left sd-o-num-strong" + (hover ? " sd-s-score" : ""), text: c.score === null ? "—" : String(c.score), title: hover || null,
@@ -999,9 +997,8 @@
             h("td", { class: "sd-left" }, h("span", { text: c.location || "Unknown" }), c.distanceKm === null || c.distanceKm === undefined ? null : sub(c.distanceKm + " km")),
             h("td", { class: "sd-left" }, h("span", { text: chat ? c.employmentType : c.employment }), chat && c.employmentEvidence ? sub(c.employmentEvidence, "sd-s-clamp") : null),
             h("td", { class: "sd-left", text: c.languages || "–" }),
-            h("td", { class: "sd-left", text: c.years === null || c.years === undefined ? (chat ? "—" : "Unverified") : String(c.years) }),
-            h("td", { class: "sd-left" }, status ? sub(status, "sd-s-listatus") : null,
-              flags.length ? h("ul", { class: "sd-s-flags" }, flags.map(function (x) { return h("li", { text: x }); })) : (status ? null : h("span", { class: "sd-muted", text: "—" }))));
+            h("td", { class: "sd-left" }, h("span", { class: "sd-s-yrs", text: typeof c.yearsTotal === "number" ? c.yearsTotal + " yrs" : "–" }),
+              typeof c.years === "number" && c.years !== c.yearsTotal ? sub(c.years + " relevant") : null));
         }) : h("tr", null, h("td", { class: "sd-left sd-muted", colspan: String(cols.length), text: "Nobody here yet." })))));
     }
     function renderResults(v) {
@@ -1281,6 +1278,7 @@
           "  current_title, current_company, location (\"Gent, Belgium\")",
           "  employment_type           \"Permanent\" | \"Freelance\" | \"Unclear\";  freelance_evidence  (why)",
           "  phone, phone_verified     \"Verified\" | \"Unverified\" | \"None\";  email",
+          "  years_experience          total years of professional experience (whole number);  relevant_years  years relevant to this role",
           "  french, english           e.g. \"Native\", \"Fluent\", \"Basic\", \"Unconfirmed\"",
           "  score                     0-100 (required unless excluded);  score_breakdown  object or text",
           "  skills                    object {\"Python\": \"Yes\"} or \"Python=Yes;Airflow=No\"",
@@ -1292,7 +1290,7 @@
           "Example:",
           JSON.stringify([{ first_name: "Example", last_name: "Person", linkedin_url: "https://www.linkedin.com/in/example-person", current_title: s.title || "Security Engineer",
             current_company: "Example NV", location: "Gent, Belgium", employment_type: s.contract === "freelance" ? "Freelance" : "Permanent", freelance_evidence: "",
-            phone: "+32 470 00 00 00", phone_verified: "Verified", email: "example.person@example.com", french: "Fluent", english: "Fluent", score: 86,
+            phone: "+32 470 00 00 00", phone_verified: "Verified", email: "example.person@example.com", years_experience: 12, relevant_years: 7, french: "Fluent", english: "Fluent", score: 86,
             score_breakdown: { "Must-haves": 40, Experience: 25, Languages: 15, Location: 6 }, skills: { Python: "Yes", Kubernetes: "No" }, in_atlas: false, cv_on_file: false,
             gaps: "No cloud certification", notes: "Security Engineer at Example NV since 2021" },
             { first_name: "Other", last_name: "Person", linkedin_url: "https://www.linkedin.com/in/other-person", current_company: "Other NV", excluded: true, reason: "Lives in Lille (France)" }], null, 2)].join("\n");
@@ -1309,12 +1307,13 @@
           "  currentTitle, currentCompany, startDate (YYYY-MM at the current company), city (\"Gent, Belgium\")",
           "  employmentType   \"permanent\" | \"freelance\" | \"unclear\"",
           "  relevantYears    whole number, from the job dates",
+          "  years_experience total years of professional experience (whole number, from the first job start date)",
           "  dutchEvidence, frenchEvidence, skills (text or a list), notes",
           "  mustHaves        {\"<must-have>\": \"confirmed\" | \"not_on_profile\"}; this search's must-haves: " + (musts.length ? musts.join(" · ") : "none"),
           "  profileNotFound  true when the profile cannot be found (the other fields are then ignored)",
           "Example:",
           JSON.stringify([{ personId: first.id, linkedinUrl: first.linkedin || "https://www.linkedin.com/in/example-person", currentTitle: s.title || "Data Engineer",
-            currentCompany: "Example NV", startDate: "2022-03", city: "Gent, Belgium", employmentType: "permanent", relevantYears: 6,
+            currentCompany: "Example NV", startDate: "2022-03", city: "Gent, Belgium", employmentType: "permanent", relevantYears: 6, years_experience: 11,
             dutchEvidence: "Dutch – native (Languages section)", frenchEvidence: "French – professional working proficiency", skills: "Python, Airflow, SQL",
             mustHaves: mh, profileNotFound: false, notes: "Data Engineer at Example NV since 2022-03; before: BI developer 2018-2022" },
             { personId: second.id, profileNotFound: true }], null, 2)].join("\n");
@@ -1324,11 +1323,12 @@
         "  currentTitle, currentCompany, city (\"Gent, Belgium\")",
         "  employmentType   \"permanent\" | \"freelance\" | \"unclear\" (or own company, interim…)",
         "  relevantYears    whole number, from the job dates",
+        "  years_experience total years of professional experience (whole number, from the first job start date)",
         "  dutchEvidence, frenchEvidence, skills (text or a list), notes",
         "People already known (list below) or already in this search are refused per row with the reason.",
         "Example:",
         JSON.stringify([{ name: "Example Person", linkedinUrl: "https://www.linkedin.com/in/example-person", currentTitle: s.title || "Data Engineer", currentCompany: "Example NV",
-          city: "Antwerpen, Belgium", employmentType: "permanent", relevantYears: 7, dutchEvidence: "Dutch – native (Languages section)", frenchEvidence: "",
+          city: "Antwerpen, Belgium", employmentType: "permanent", relevantYears: 7, years_experience: 9, dutchEvidence: "Dutch – native (Languages section)", frenchEvidence: "",
           skills: ["Python", "Airflow"], notes: "Data Engineer at Example NV since 2021-01; before: Developer at Other NV 2017-2020" }], null, 2)].join("\n");
     }
     function bulkBox(s, kind, budget) {
