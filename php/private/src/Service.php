@@ -184,6 +184,26 @@ final class Service
             'counts' => ['signals' => $total, 'ticked' => $ticked, 'rejected' => $rejectedCount]];
     }
 
+    /**
+     * Companies with a hiring signal (Signals tab) found on or after $since (yyyy-mm-dd), for the 🔥 Hot badge on Trigger signals:
+     * company key => newest date, domain => newest date. Read-only, cached like the Signals page.
+     * @return array{companies:array<string,string>,domains:array<string,string>}
+     */
+    public function recentCompanies(string $since): array
+    {
+        $out = ['companies' => [], 'domains' => []];
+        foreach (Sheet::blocks($this->readCached(Sheet::SIGNALS)) as $b) foreach ($b['rows'] as $r) {
+            $c = $r['cells'];
+            $date = ExcelDate::cellToIso($c[0] ?? null) ?? $b['date'];
+            if ($date === null || $date < $since) continue;
+            $k = OutreachBusiness::companyKey(self::d($c, Sheet::COMPANY));
+            if ($k !== '' && ($out['companies'][$k] ?? '') < $date) $out['companies'][$k] = $date;
+            $d = TriggerSignals::domainKey(self::d($c, Sheet::DOMAIN));
+            if ($d !== '' && ($out['domains'][$d] ?? '') < $date) $out['domains'][$d] = $date;
+        }
+        return $out;
+    }
+
     /** Decision Makers / HR Decision Makers tab: header check result. */
     private static function dmHeaderProblem(array $dmRows, string $tab = Sheet::DECISION_MAKERS): ?string
     {

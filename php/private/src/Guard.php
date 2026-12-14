@@ -22,7 +22,13 @@
 //                                     format  A{r}
 //                                     => never cleared or deleted; S, T, U and N:Q on their own are never written.
 //   HR Decision Makers              : same as Decision Makers
-//   Anything else                   : never written. Row 1 (headers) is never written anywhere.
+//   Trigger signals                 : values  A{r}:S{r} (sweep import: row append) | N{r} (decision maker LinkedIn)
+//                                             P{r}:R{r} (Status, Reviewed by, Reviewed at) | P{r}:S{r} (+ Notes: reject reason)
+//                                     format  A{r}:S{r} (dates of an imported row) | R{r} (Reviewed at)
+//                                     header  A1:S1, only while row 1 is empty (the app created the tab or found it empty)
+//                                     addSheet: the tab itself, only when it does not exist
+//                                     => never cleared or deleted.
+//   Anything else                   : never written. Row 1 (headers) is never written anywhere else.
 declare(strict_types=1);
 
 namespace SignalDesk;
@@ -50,7 +56,18 @@ final class Guard
             'format' => ['A:A', 'C:C'],
             'clear' => ['A:Q'],
         ],
+        Sheet::TRIGGERS => [
+            'values' => ['A:S', 'N:N', 'P:R', 'P:S'],
+            'format' => ['A:S', 'R:R'],
+            'header' => ['A:S'],
+        ],
     ];
+
+    /** The only tab the app may ever create. */
+    public static function assertAddSheet(string $sheet): void
+    {
+        if ($sheet !== Sheet::TRIGGERS) throw new ForbiddenWriteError("Refused: the app never creates the \"$sheet\" tab");
+    }
 
     /** @return int the (single) row number the write targets */
     public static function assert(string $op, string $sheet, string $address): int
@@ -64,7 +81,7 @@ final class Guard
             throw new ForbiddenWriteError("Refused: invalid address \"$address\"");
         }
         if ($r1 !== $r2) throw new ForbiddenWriteError('Refused: writes are limited to a single row');
-        if ($r1 < 2) throw new ForbiddenWriteError('Refused: the header row is never written');
+        if ($op === 'header' ? $r1 !== 1 : $r1 < 2) throw new ForbiddenWriteError($op === 'header' ? 'Refused: a header write is row 1 only' : 'Refused: the header row is never written');
         $span = A1::indexToCol($c1) . ':' . A1::indexToCol($c2);
         $allowed = self::ALLOWED[$sheet][$op] ?? [];
         if (!in_array($span, $allowed, true)) {

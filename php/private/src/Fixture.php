@@ -116,6 +116,33 @@ final class Fixture
             $hr[] = array_merge($row, [$s, $t, $u]);
         }
         return [Sheet::SIGNALS => $signals, Sheet::VERIFY => $verify, Sheet::DECISION_MAKERS => $dm,
-            Sheet::HR => $hr, Sheet::HR_DECISION_MAKERS => [Sheet::DM_TAB_HEADERS]];
+            Sheet::HR => $hr, Sheet::HR_DECISION_MAKERS => [Sheet::DM_TAB_HEADERS], Sheet::TRIGGERS => self::triggers($today)];
+    }
+
+    /** "Trigger signals": every status, a 🔥 Hot company (it has hiring signals above), Act by soon / past, and one duplicate row. */
+    public static function triggers(\DateTimeImmutable $today): array
+    {
+        $d = fn (int $n) => ExcelDate::isoToSerial($today->modify(($n >= 0 ? '+' : '') . $n . ' days')->format('Y-m-d'));
+        $rows = [Sheet::TRIGGER_HEADERS];
+        $rows[] = [$d(-2), 'Example Logistics NV', 'example-logistics.test', 'New tech leader', 'Appointed a new CIO from a logistics scale-up; first 100 days usually bring a team review.',
+            'https://news.example.com/example-logistics-new-cio', $d(-5), '4-12', $d(3), 'High', 'High', 'Morgan Example', 'CIO', 'https://www.linkedin.com/in/example-new-cio',
+            'Congratulations on the new CIO role at Example Logistics. Happy to share how other logistics IT teams staffed their first 100 days.', 'New', '', '', ''];
+        $rows[] = [$d(-2), 'Fictional Robotics BV', 'fictional-robotics.test', 'Funding', 'Raised a 20M Series B to expand the engineering team in Ghent.',
+            'https://news.example.com/fictional-robotics-series-b', $d(-10), '8-16', $d(46), 'Medium', 'High', '', '', '',
+            'Congratulations on the Series B. Growing an engineering team in Ghent fast is exactly what we help with.', 'New', '', '', ''];
+        $rows[] = [$d(-1), 'Fictional Robotics BV', 'fictional-robotics.test', 'Funding', 'Raised a 20M Series B (same article, found twice).',
+            'https://news.example.com/fictional-robotics-series-b?utm_source=feed', $d(-10), '8-16', $d(46), 'Medium', 'High', '', '', '', '', 'New', '', '', 'Duplicate row: hidden on the page'];
+        $rows[] = [$d(-1), 'Placeholder Cloud SRL', 'placeholder-cloud.test', 'Expansion/new office', 'Opening a second office in Liège with 40 new roles planned for 2027.',
+            'https://news.example.com/placeholder-cloud-liege', $d(-3), '6-12', $d(39), 'Medium', 'Low', 'Ari Placeholder', 'COO', '', '', 'New', '', '', ''];
+        $rows[] = [$d(-9), 'Demo Bank SA', 'demo-bank.test', 'Regulatory (NIS2/DORA/other)', 'DORA programme announced; the ICT risk team is to grow next year.',
+            'https://news.example.com/demo-bank-dora', $d(-20), '6-12', $d(-2), 'High', 'Low', 'Sam Regulator', 'Head of ICT Risk', 'https://www.linkedin.com/in/example-ict-risk',
+            'Saw the DORA programme announcement. We place ICT risk and resilience specialists in Belgian banks.', 'Verified', 'Jonathan Perkins', $d(-8) + 0.4, ''];
+        $rows[] = [$d(-9), 'Imaginary Retail Group', 'imaginary-retail.test', 'Leader departure', 'Head of Stores left the company.',
+            'https://news.example.com/imaginary-retail-departure', $d(-12), '4-8', $d(16), 'Low', 'Low', '', '', '', '', 'Rejected', 'Jonathan Perkins', $d(-8) + 0.45,
+            'Rejected (' . $today->modify('-8 days')->format('Y-m-d') . '): not an IT role'];
+        $rows[] = [$d(-16), 'Sample MSSP BV', 'sample-mssp.test', 'Contract win', 'Won a 3-year managed SOC contract with a Belgian utility.',
+            'https://news.example.com/sample-mssp-soc-contract', $d(-18), '2-6', $d(10), 'High', 'High', 'Jo Placeholder', 'CISO', 'https://www.linkedin.com/in/example-ciso',
+            'Congratulations on the SOC contract. Scaling a SOC team quickly is where we can help.', 'Approved', 'Jonathan Perkins', $d(-15) + 0.5, ''];
+        return $rows;
     }
 }

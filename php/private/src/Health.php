@@ -10,7 +10,24 @@ final class Health
     /** @return array<int,array{0:string,1:string,2:string}> [check, status OK|WARN|FAIL, detail] */
     public static function checks(array $config, string $privateDir, string $layout, string $origin): array
     {
-        return array_merge(self::baseChecks($config, $privateDir, $layout, $origin), self::atlasChecks($config, $privateDir), self::aiChecks($config), self::prospeoChecks($config), self::lemlistChecks($config), self::sourcingChecks($config));
+        return array_merge(self::baseChecks($config, $privateDir, $layout, $origin), self::atlasChecks($config, $privateDir), self::aiChecks($config), self::prospeoChecks($config), self::lemlistChecks($config), self::sourcingChecks($config), self::triggerChecks($config));
+    }
+
+    /** BD › Trigger signals: the last weekly sweep (newest "Date found" on the tab and how many triggers carry it) and the last import. */
+    public static function triggerChecks(array $config, ?TriggerSignals $t = null): array
+    {
+        $name = 'Trigger signals: last sweep';
+        try {
+            $t ??= new TriggerSignals(Config::backend($config), (string) $config['STORAGE_DIR'], $config, (string) ($config['TIMEZONE'] ?? 'Europe/Brussels'));
+            $s = $t->sweep();
+        } catch (\Throwable) {
+            return [[$name, 'WARN', 'could not read the "Trigger signals" tab']];
+        }
+        $imp = $s['lastImport'];
+        $last = $imp ? '; last import ' . substr((string) $imp['at'], 0, 16) . ' UTC: ' . (int) $imp['added'] . ' added, ' . (int) $imp['duplicates'] . ' already there, ' . (int) $imp['errors'] . ' with errors' : '';
+        if ($s['lastDate'] === null) return [[$name, 'WARN', 'no sweep yet: the tab is created by the first "Add sweep results"' . $last]];
+        $age = (int) round((strtotime($s['lastDate'] . ' 12:00 UTC') - strtotime(gmdate('Y-m-d') . ' 12:00 UTC')) / -86400);
+        return [[$name, $age > 8 ? 'WARN' : 'OK', $s['lastDate'] . ': ' . $s['rowsFound'] . ' trigger(s) found' . ($age > 8 ? " ($age days ago: the weekly sweep is late)" : '') . ', ' . $s['total'] . ' on the tab' . $last]];
     }
 
     /**

@@ -449,6 +449,33 @@ Date Verified	Verified By	Date Found	Company	Domain	Job Title	Role Group	Role Su
 - On the **Hr signals** tab the app only ever writes column **M** and appends rows; it never clears or deletes rows, and never writes S, T or U (fill name, title and note in Excel, as on the verify tab).
 - Approved rows get Status **Ready to push** and **Source Row** = the row number on the Hr signals tab. The same person is never sent twice for the same job, and **Undo** works only for the app's own last HR approval.
 
+## Trigger signals (Business Development › Trigger signals)
+
+Pre-hiring triggers (not job posts), researched weekly by a Claude task. The task pastes its results as JSON into **+ Add sweep results** on the page (URL `/bd/triggers`). The sub-tab shows how many triggers have status **New**.
+
+**Data:** the tab **Trigger signals** in the master workbook. You do not need to create it: the first import creates the tab and writes its header row (A1:S1). This is the only tab the app ever creates, and the only header row it ever writes, and only while row 1 is empty. If the tab exists with a different header row, nothing is written and the page says which cell is wrong. Columns, exactly:
+
+```
+Date found	Company	Domain	Trigger type	Summary	Source URL	Source date	Lag (weeks)	Act by	Relevance	Confidence	Decision maker name	Decision maker title	Decision maker LinkedIn	Opener	Status	Reviewed by	Reviewed at	Notes
+```
+
+- **Trigger types** (fixed list): New tech leader, Leader departure, Recruiter departure, Funding, Acquisition/M&A, Expansion/new office, Product launch, Contract win, Regulatory (NIS2/DORA/other), Hiring intent post, Team departures, Growth guidance.
+- **Status**: New, Verified, Rejected, Approved, In lemlist.
+- **What the app writes on this tab:** imported rows (A:S, Status New), column N (decision maker LinkedIn), P:R (Status, Reviewed by, Reviewed at), and P:S on a reject (the reason is added to Notes). It never clears or deletes rows. It never writes the Signals tab, or S/T/U of the verify tabs.
+- **Import JSON fields** (snake_case; camelCase also works):
+  - Required: `company`, `trigger_type`, `summary`, `source_url`, `relevance` (High/Medium/Low), `confidence` (High/Low).
+  - Optional: `domain`, `source_date`, `lag_weeks` (e.g. "4-12"), `act_by`, `dm_name`, `dm_title`, `dm_linkedin`, `opener`, `notes`, `date_found` (default today).
+  - Without `act_by`, it is the source date (or today) plus the first lag number in weeks, or plus 4 weeks if there is no lag.
+  - At most 60 per paste.
+- **Dedupe:** the same company, trigger type and source URL is never added or shown twice. Tracking parameters such as `utm_` don't count, and company names ignore NV/BV/SA etc. The same company with a different or newer trigger shows both, newest first.
+- **🔥 Hot:** the company (or its domain) has a hiring signal on the Signals tab found in the last 14 days. **Act by** is red within 7 days or when past.
+- **Approve decision maker** works only on a Verified trigger with a linkedin.com/in/ link, and asks for a confirm first.
+  - If **Settings** (on the page) has a lemlist campaign for that trigger type and `LEMLIST_WRITES=on`, the person is added to that campaign (`POST /campaigns/{id}/leads`, by LinkedIn link, with name, company, title and the opener as `{{icebreaker}}`; `deduplicate=true`; never twice for the same campaign and person). The status becomes **In lemlist**.
+  - Otherwise the status becomes **Approved** and nothing is sent.
+  - Test the first real push on a test campaign: lemlist must accept a lead without an email for that campaign.
+- **Health page:** "Trigger signals: last sweep" shows the newest Date found, how many triggers carry it, and the last import (added, already there, errors). It shows WARN after 8 days without a sweep.
+- **Limits per user per hour:** 20 imports, 300 reviews, 60 approvals. The audit log has ids, row numbers and counts only, never summaries, openers, names or links.
+
 ## lemlist (Dashboard, Calls & Inbox) — Phase 1: data sync and webhook
 
 Signal Desk reads your lemlist campaigns into its own database, **storage/lemlist.sqlite**, so the Dashboard, Calls and Inbox tabs are fast. Phase 1 adds no new screen yet; check it on `/health.php`.

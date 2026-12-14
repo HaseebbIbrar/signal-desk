@@ -2662,9 +2662,276 @@
     }, 60000);
   }
 
+  // ================================================================ BD › Trigger signals (pre-hiring triggers, "Trigger signals" tab)
+  // Cards newest first; filters by type, status, relevance and company. Verify / Reject (reason) / decision maker LinkedIn /
+  // Approve (lemlist only when Settings has a campaign for the trigger type and LEMLIST_WRITES is on). Text via textContent only.
+  var TRIGGER_FORMAT = [
+    "One JSON list, one object per trigger (snake_case; camelCase also works):",
+    "  company           required",
+    "  trigger_type      required, one of the 12 types (see the Type filter)",
+    "  summary           required, one line",
+    "  source_url        required, the article / post / filing",
+    "  relevance         required: High, Medium or Low",
+    "  confidence        required: High or Low",
+    "  domain, source_date (yyyy-mm-dd), lag_weeks (e.g. \"4-12\"), act_by (yyyy-mm-dd)",
+    "  dm_name, dm_title, dm_linkedin (linkedin.com/in/…), opener, notes, date_found (default today)",
+    "No act_by: source date (or today) + the first lag number in weeks (4 weeks without a lag).",
+    "Duplicates (same company + trigger type + source URL) are skipped. Status is always New.",
+    "",
+    JSON.stringify([{ company: "Example NV", domain: "example.com", trigger_type: "New tech leader", summary: "Appointed a new CIO from a fintech scale-up.",
+      source_url: "https://news.example.com/example-new-cio", source_date: "2026-12-10", lag_weeks: "4-12", relevance: "High", confidence: "High",
+      dm_name: "Alex Example", dm_title: "CIO", dm_linkedin: "https://www.linkedin.com/in/alex-example", opener: "Congratulations on the new CIO role…" }], null, 1)
+  ].join("\n");
+
+  function setTriggerCount(n) {
+    var el = document.querySelector('.sd-sub-count[data-count="triggers"]');
+    if (el) { el.textContent = n > 0 ? String(n) : ""; el.title = n > 0 ? n + " new trigger" + (n === 1 ? "" : "s") : ""; }
+  }
+  function refreshTriggerCount() {
+    if (!document.querySelector('.sd-sub-count[data-count="triggers"]') || page === "triggers") return;
+    api("/api/triggers/count").then(function (d) { setTriggerCount(d.new); }, function () { /* the badge is a convenience */ });
+  }
+
+  function triggersPage() {
+    var st = { v: null, loading: true, error: null, busy: null, notice: null, type: "", status: "open", rel: "", q: "", open: {}, msg: {}, importRes: null };
+    var header = h("section", { class: "space-y-3 rounded-2xl border border-line bg-card/80 p-3" });
+    var msgs = h("div", { class: "space-y-2" });
+    var tools = h("div", { class: "space-y-2" });
+    var list = h("ul", { class: "space-y-3" });
+    clear(app);
+    app.appendChild(h("div", { class: "space-y-4" }, header, msgs, tools, list));
+
+    function load() {
+      st.loading = true; st.error = null; renderMsgs();
+      return api("/api/triggers", { onBusy: function (n) { st.busy = busyText(n); renderMsgs(); } })
+        .then(function (v) { st.v = v; setTriggerCount(v.counts.New); }, function (e) { st.error = e.message; })
+        .then(function () { st.loading = false; render(); });
+    }
+    function campaignName(id) {
+      var c = (st.v.campaigns || []).filter(function (x) { return x.id === id; })[0];
+      return c ? c.name : id;
+    }
+    function shown() {
+      var q = st.q.trim().toLowerCase();
+      return (st.v ? st.v.items : []).filter(function (t) {
+        if (st.type && t.type !== st.type) return false;
+        if (st.rel && t.relevance !== st.rel) return false;
+        if (st.status === "open" ? (t.status !== "New" && t.status !== "Verified") : (st.status && t.status !== st.status)) return false;
+        return !q || t.company.toLowerCase().indexOf(q) >= 0 || (t.domain || "").toLowerCase().indexOf(q) >= 0;
+      });
+    }
+    function select(label, value, options, onchange) {
+      return h("label", { class: "sd-t-filter" }, h("span", { class: "text-xs text-white/60", text: label }),
+        h("select", { class: fieldClass, onchange: function (e) { onchange(e.target.value); renderList(); renderHeader(); } },
+          options.map(function (o) { return h("option", { value: o[0], selected: o[0] === value, text: o[1] }); })));
+    }
+    function renderHeader() {
+      clear(header);
+      var v = st.v;
+      var c = v ? v.counts : {};
+      header.appendChild(h("div", null, h("h1", { class: "text-lg font-semibold", text: "Trigger signals" }),
+        h("p", { class: "text-sm text-white/70" }, v ? [h("strong", { class: "text-pink-soft", text: String(c.New) }), " new · ", h("strong", { class: "text-white", text: String(c.Verified) }), " verified · ",
+          h("strong", { class: "text-ok", text: String(c.Approved + c["In lemlist"]) }), " approved · ", String(c.Rejected) + " rejected",
+          v.duplicates ? " · " + v.duplicates + " duplicate row" + (v.duplicates === 1 ? "" : "s") + " hidden" : ""] : ["Pre-hiring triggers (not job posts), researched weekly."])));
+      if (!v) return;
+      header.appendChild(h("div", { class: "sd-t-filters" },
+        select("Trigger type", st.type, [["", "All types"]].concat(v.types.map(function (t) { return [t, t]; })), function (x) { st.type = x; }),
+        select("Status", st.status, [["open", "Open (New + Verified)"], ["", "All"]].concat(v.statuses.map(function (s) { return [s, s]; })), function (x) { st.status = x; }),
+        select("Relevance", st.rel, [["", "All"]].concat(v.relevance.map(function (r) { return [r, r]; })), function (x) { st.rel = x; })));
+      header.appendChild(h("input", { class: fieldClass, type: "search", placeholder: "Search company…", value: st.q, "aria-label": "Search company",
+        oninput: function (e) { st.q = e.target.value; renderList(); } }));
+    }
+    function renderMsgs() {
+      clear(msgs);
+      if (st.busy) msgs.appendChild(notice("busy", st.busy));
+      if (st.notice) msgs.appendChild(notice(st.notice.kind, st.notice.text, function () { st.notice = null; renderMsgs(); }));
+      (st.v ? st.v.warnings : []).forEach(function (w) { msgs.appendChild(notice("warn", w)); });
+      if (st.v && st.v.tab === "missing") msgs.appendChild(notice("warn", "The \"Trigger signals\" tab does not exist yet in the master workbook. The first \"Add sweep results\" creates it with its header row."));
+      if (st.error) msgs.appendChild(h("div", null, notice("error", st.error), h("button", { type: "button", class: "mt-1 text-sm underline", onclick: load, text: "Retry" })));
+      if (st.loading && !st.v) msgs.appendChild(h("p", { class: "flex items-center gap-2 text-sm text-white/70" }, h("span", { class: "sd-spinner" }), " Reading the master sheet…"));
+    }
+
+    // ---------------------------------------------------------- Add sweep results + Settings
+    function renderTools() {
+      clear(tools);
+      if (!st.v) return;
+      var ta = h("textarea", { class: fieldClass + " sd-t-json", rows: "8", spellcheck: "false", placeholder: "[ { \"company\": …, \"trigger_type\": …, … } ]", "aria-label": "Sweep results (JSON)" });
+      var res = h("div", { class: "space-y-2" });
+      var btn = h("button", { type: "button", class: "sd-btn sd-btn-on", text: "Add to the Trigger signals tab" });
+      function drawRes() {
+        clear(res);
+        var r = st.importRes;
+        if (!r) return;
+        res.appendChild(notice(r.errors ? "warn" : "ok", r.message));
+        var rows = r.results.filter(function (x) { return x.status !== "added"; });
+        if (rows.length) res.appendChild(h("ul", { class: "sd-t-results" }, rows.map(function (x) {
+          return h("li", { class: x.ok ? "text-white/70" : "text-bad", text: "#" + x.index + (x.company ? " " + x.company : "") + ": " + (x.message || x.status) });
+        })));
+      }
+      btn.addEventListener("click", function () {
+        if (!ta.value.trim()) return;
+        btn.disabled = true; btn.textContent = "Adding…"; clear(res);
+        api("/api/triggers/import-bulk", { method: "POST", body: { json: ta.value }, onBusy: function (n) { clear(res); if (n) res.appendChild(notice("busy", busyText(n))); } })
+          .then(function (r) { st.importRes = r; if (r.added) ta.value = ""; return load(); }, function (e) { st.importRes = null; clear(res); res.appendChild(notice("error", e.message)); })
+          .then(function () { btn.disabled = false; btn.textContent = "Add to the Trigger signals tab"; drawRes(); });
+      });
+      drawRes();
+      var add = h("details", { class: "group rounded-2xl border border-line bg-card/60 p-3", open: !!st.open.add, ontoggle: function (e) { st.open.add = e.target.open; } },
+        h("summary", { class: "text-sm font-medium text-pink-soft hover:text-white", text: "+ Add sweep results (JSON from the weekly Claude task)" }),
+        h("div", { class: "mt-2 space-y-2" }, h("pre", { class: "sd-t-format", text: TRIGGER_FORMAT }), ta, btn, res));
+
+      var v = st.v;
+      var picks = {};
+      var setMsg = h("div");
+      var rows = v.types.map(function (t) {
+        picks[t] = v.settings.campaigns[t] || "";
+        var opts = [["", "— none: approve = status Approved —"]].concat((v.campaigns || []).map(function (c) { return [c.id, c.name]; }));
+        if (picks[t] && !(v.campaigns || []).some(function (c) { return c.id === picks[t]; })) opts.push([picks[t], picks[t] + " (not running)"]);
+        return h("label", { class: "sd-t-setting" }, h("span", { class: "text-sm text-white/80", text: t }),
+          h("select", { class: fieldClass, disabled: !v.lemlist, onchange: function (e) { picks[t] = e.target.value; } },
+            opts.map(function (o) { return h("option", { value: o[0], selected: o[0] === picks[t], text: o[1] }); })));
+      });
+      var save = h("button", { type: "button", class: "sd-btn sd-btn-on", disabled: !v.lemlist, text: "Save settings" });
+      save.addEventListener("click", function () {
+        save.disabled = true; clear(setMsg);
+        api("/api/triggers/settings", { method: "POST", body: { campaigns: picks } })
+          .then(function (r) { v.settings = r.settings; setMsg.appendChild(notice("ok", "Saved: " + Object.keys(r.settings.campaigns).length + " trigger type(s) with a lemlist campaign.")); },
+            function (e) { setMsg.appendChild(notice("error", e.message)); })
+          .then(function () { save.disabled = false; });
+      });
+      var settings = h("details", { class: "group rounded-2xl border border-line bg-card/60 p-3", open: !!st.open.settings, ontoggle: function (e) { st.open.settings = e.target.open; } },
+        h("summary", { class: "text-sm font-medium text-white/80 hover:text-white", text: "Settings: lemlist campaign per trigger type" }),
+        h("div", { class: "mt-2 space-y-2" },
+          h("p", { class: "text-sm text-white/60", text: !v.lemlist ? "lemlist is not configured: approving marks the decision maker Approved, nothing is sent."
+            : "Approve adds the decision maker to the campaign set for the trigger type (status In lemlist)" + (v.writesOn ? "." : ". LEMLIST_WRITES is off: preview only, nothing is sent and the status becomes Approved.") + " No campaign: status Approved."
+              + ((v.campaigns || []).length ? "" : " No running lemlist campaigns are synced yet (the lemlist sync runs every 15 minutes).") }),
+          h("div", { class: "sd-t-settings" }, rows), save, setMsg));
+      tools.appendChild(add);
+      tools.appendChild(settings);
+    }
+
+    // ---------------------------------------------------------- one trigger
+    function post(t, route, body, box) {
+      clear(box);
+      return api("/api/triggers/" + route, { method: "POST", body: Object.assign({ row: t.row, key: t.key }, body),
+        onBusy: function (n) { clear(box); if (n) box.appendChild(notice("busy", busyText(n))); } })
+        .then(function (r) { st.msg[t.key] = r.message ? { kind: r.trigger === "In lemlist" ? "ok" : "warn", text: r.message } : null; return load(); }, function (e) {
+          clear(box);
+          box.appendChild(notice("error", e.message));
+          if (e.code === "ROW_CHANGED") box.appendChild(h("button", { type: "button", class: "sd-btn-secondary mt-1", onclick: load, text: "Refresh" }));
+          throw e;
+        });
+    }
+    function copyText(text, btn) {
+      var done = function () { btn.textContent = "Copied ✓"; setTimeout(function () { btn.textContent = "Copy"; }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function () { btn.textContent = "Copy failed"; });
+      else btn.textContent = "Select and copy";
+    }
+    function card(t) {
+      var box = h("div", { class: "space-y-2" });
+      var approved = t.status === "Approved" || t.status === "In lemlist";
+      var src = safeHref(t.sourceUrl);
+      var host = "";
+      try { host = src ? new URL(src).hostname.replace(/^www\./, "") : ""; } catch (e) { host = ""; }
+      var li = safeHref(t.dmLinkedin);
+      var campaign = st.v.settings.campaigns[t.type];
+
+      var acts = h("div", { class: "flex flex-wrap items-center gap-2" });
+      function act(label, cls, fn) {
+        var b = h("button", { type: "button", class: cls, text: label });
+        b.addEventListener("click", function () { b.disabled = true; fn().then(null, function () { b.disabled = false; }); });
+        return b;
+      }
+      if (t.status === "New" || t.status === "Rejected") acts.appendChild(act(t.status === "Rejected" ? "Verify (re-open)" : "✓ Verify", "sd-btn sd-btn-on", function () { return post(t, "review", { action: "verify" }, box); }));
+      if (t.status === "Verified") {
+        acts.appendChild(act("✓ Approve decision maker", "sd-btn-approve", function () {
+          if (!t.dmLinkedin) { clear(box); box.appendChild(notice("error", "Add the decision maker's LinkedIn first.")); return Promise.reject(new Error("no link")); }
+          var push = campaign && st.v.lemlist && st.v.writesOn;
+          var text = push ? "Add " + (t.dmName || "this decision maker") + " to the lemlist campaign \"" + campaignName(campaign) + "\" (set for " + t.type + ")? lemlist starts that campaign's sequence for them."
+            : "Mark " + (t.dmName || "this decision maker") + " Approved? Nothing is sent: " + (!campaign ? "no lemlist campaign is set for " + t.type + " in Settings." : !st.v.lemlist ? "lemlist is not configured." : "LEMLIST_WRITES is off (preview mode).");
+          return confirmDialog("Approve decision maker", text, push ? "Approve and add to lemlist" : "Approve").then(function (ok) {
+            if (!ok) return Promise.reject(new Error("cancelled"));
+            return post(t, "approve", { confirm: true }, box);
+          });
+        }));
+      }
+      if (t.status === "New" || t.status === "Verified") {
+        var reason = h("input", { class: fieldClass, type: "text", maxlength: "300", placeholder: "Reason (goes to Notes)", "aria-label": "Reject reason for " + t.company });
+        var rej = h("button", { type: "button", class: "sd-btn", text: "Reject" });
+        rej.addEventListener("click", function () {
+          if (!reason.value.trim()) { reason.focus(); clear(box); box.appendChild(notice("error", "Give a reason for the reject.")); return; }
+          rej.disabled = true;
+          post(t, "review", { action: "reject", reason: reason.value.trim() }, box).then(null, function () { rej.disabled = false; });
+        });
+        acts.appendChild(h("details", { class: "sd-t-reject" }, h("summary", { class: "sd-btn-secondary", text: "Reject…" }), h("div", { class: "mt-2 flex gap-2" }, reason, rej)));
+      }
+
+      var liEdit = null;
+      if (!approved && t.status !== "Rejected") {
+        var liIn = h("input", { class: fieldClass, type: "url", inputmode: "url", autocapitalize: "off", spellcheck: "false", value: t.dmLinkedin, placeholder: "https://www.linkedin.com/in/…",
+          "aria-label": "Decision maker LinkedIn for " + t.company });
+        var liBtn = h("button", { type: "button", class: "sd-btn-secondary shrink-0", text: "Save" });
+        liBtn.addEventListener("click", function () {
+          var raw = liIn.value.trim();
+          var r = raw ? normaliseLinkedIn(raw) : { ok: true, url: "" };
+          if (!r.ok || (raw && r.url.indexOf("/in/") < 0)) { clear(box); box.appendChild(notice("error", r.ok ? "Use a linkedin.com/in/… profile link." : r.error)); return; }
+          if (!raw && t.dmLinkedin && !window.confirm("Clear the decision maker LinkedIn (column N) for " + t.company + "?")) return;
+          liBtn.disabled = true;
+          post(t, "linkedin", { link: r.url }, box).then(null, function () { liBtn.disabled = false; });
+        });
+        liEdit = h("details", { class: "group", open: !t.dmLinkedin && t.status === "Verified" },
+          h("summary", { class: "text-sm text-white/60 hover:text-white", text: t.dmLinkedin ? "▸ Edit decision maker LinkedIn" : "▸ Add decision maker LinkedIn" }),
+          h("div", { class: "mt-2 flex gap-2" }, liIn, liBtn));
+      }
+
+      var copyBtn = h("button", { type: "button", class: "sd-btn-secondary sd-t-copy", text: "Copy" });
+      copyBtn.addEventListener("click", function () { copyText(t.opener, copyBtn); });
+      var statusTone = t.status === "New" ? "pink" : approved ? "ok" : "";
+      var m = st.msg[t.key];
+      return h("li", { class: "sd-t-card" + (t.status === "Rejected" ? " sd-t-rejected" : "") },
+        h("div", { class: "flex flex-wrap items-start justify-between gap-2" },
+          h("div", { class: "min-w-0" },
+            h("h3", { class: "font-semibold leading-snug" }, t.company, t.domain ? h("span", { class: "sd-t-domain", text: t.domain }) : null),
+            h("div", { class: "mt-1 flex flex-wrap items-center gap-1.5" },
+              h("span", { class: "sd-t-type", text: t.type }),
+              t.hot ? h("span", { class: "sd-t-hot", title: "Hiring signal for this company found on " + t.hot + " (last 14 days)", text: "🔥 Hot" }) : null,
+              t.relevance ? chip("Relevance " + t.relevance, t.relevance === "High" ? "pink" : "") : null,
+              t.confidence ? chip("Confidence " + t.confidence) : null)),
+          chip(t.status, statusTone)),
+        h("p", { class: "mt-2 text-sm text-white/90", text: t.summary }),
+        h("p", { class: "mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-white/60" },
+          src ? h("a", { href: src, target: "_blank", rel: "noopener noreferrer", class: "text-pink-soft hover:underline", text: "Source: " + (host || "link") + " ↗" }) : h("span", { text: "No source link" }),
+          t.sourceDate ? h("span", { text: "Source date " + t.sourceDate }) : null,
+          t.lag ? h("span", { text: "Lag " + t.lag + " weeks" }) : null,
+          t.actBy ? h("span", { class: t.actSoon ? "sd-t-due" : "", text: "Act by " + t.actBy + (t.overdue ? " (past)" : t.actSoon ? " (within 7 days)" : "") }) : null),
+        h("div", { class: "sd-t-dm" },
+          h("p", { class: "text-sm" }, h("span", { class: "text-white/50", text: "Decision maker: " }),
+            t.dmName || t.dmTitle ? h("span", { class: "text-white/90", text: [t.dmName, t.dmTitle].filter(Boolean).join(", ") }) : h("span", { class: "text-white/50", text: "not found yet" }),
+            li ? h("a", { href: li, target: "_blank", rel: "noopener noreferrer", class: "sd-t-li text-pink-soft hover:underline", text: "LinkedIn ↗" }) : null),
+          liEdit),
+        t.opener ? h("div", { class: "sd-t-opener" }, h("p", { class: "min-w-0 flex-1 whitespace-pre-line text-sm text-white/85", text: t.opener }), copyBtn) : null,
+        t.notes ? h("p", { class: "mt-2 whitespace-pre-line text-xs text-white/60", text: "Notes: " + t.notes }) : null,
+        m ? h("div", { class: "mt-2" }, notice(m.kind, m.text, function () { st.msg[t.key] = null; renderList(); })) : null,
+        acts.childNodes.length ? h("div", { class: "mt-3" }, acts) : null,
+        box,
+        h("p", { class: "mt-2 text-xs text-white/40", text: "Found " + t.dateFound + " · row " + t.row + (t.reviewedBy ? " · " + t.status + " by " + t.reviewedBy + (t.reviewedAt ? " " + t.reviewedAt : "") : "") }));
+    }
+    function renderList() {
+      clear(list);
+      if (!st.v) return;
+      var items = shown();
+      if (!items.length) { list.appendChild(h("li", { class: "rounded-2xl border border-line bg-card/60 p-4 text-sm text-white/60", text: st.v.items.length ? "No triggers match these filters." : "No triggers yet." })); return; }
+      items.forEach(function (t) { list.appendChild(card(t)); });
+    }
+    function render() { renderHeader(); renderMsgs(); renderTools(); renderList(); }
+    render();
+    load();
+  }
+
   if (page === "signals") signalsPage();
   else if (page === "verified") verifiedPage();
   else if (page === "hr") verifiedPage(HR_CFG);
+  else if (page === "triggers") triggersPage();
   else if (page === "dashboard") outreachPage();
   else if (page === "calls" || page === "manual" || page === "inbox") callsPage(page);
   else if (page === "searches") sourcingSearchesPage();
@@ -2673,6 +2940,7 @@
   else if (page === "research") sourcingResearchPage();
   else if (page === "sourcingsettings") sourcingSettingsPage();
   if (page !== "calls" && page !== "manual" && page !== "inbox") refreshInboxBadge();
+  refreshTriggerCount(); // BD sub-tab: New trigger signals
   (function () { // phone: the top tabs scroll sideways inside the bar; bring the active one into view (the page itself does not move)
     var nav = document.querySelector(".sd-top-nav"), on = nav && nav.querySelector(".sd-top-tab-on");
     if (nav && on && nav.scrollWidth > nav.clientWidth) { var r = on.getBoundingClientRect(), n = nav.getBoundingClientRect(); nav.scrollLeft += r.left - n.left - (nav.clientWidth - r.width) / 2; }

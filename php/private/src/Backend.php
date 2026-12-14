@@ -23,6 +23,12 @@ interface WorkbookBackend
     public function patchNumberFormat(string $sheet, string $address, array $formats, string $sessionId): void;
     public function clearContents(string $sheet, string $address, string $sessionId): void;
     public function deleteShiftUp(string $sheet, string $address, string $sessionId): void;
+    /** Does the tab exist (loose names: ignoring case and surrounding spaces)? */
+    public function hasSheet(string $sheet): bool;
+    /** Create a tab (Guard: "Trigger signals" only). */
+    public function addSheet(string $sheet, string $sessionId): void;
+    /** Row 1 of a tab (Guard: "Trigger signals" A1:S1 only; the caller checks that row 1 is empty). */
+    public function writeHeader(string $sheet, string $address, array $values, string $sessionId): void;
 }
 
 /** In-memory workbook. With $file set, the grid is loaded from and saved to that JSON file (mock mode). */
@@ -162,6 +168,32 @@ final class MemoryBackend implements WorkbookBackend
         $this->save();
     }
 
+    public function hasSheet(string $sheet): bool
+    {
+        $this->maybeFail();
+        return isset($this->grid[$sheet]);
+    }
+
+    public function addSheet(string $sheet, string $sessionId): void
+    {
+        Guard::assertAddSheet($sheet);
+        $this->maybeFail();
+        if (isset($this->grid[$sheet])) throw new ConflictError("The \"$sheet\" tab already exists.");
+        $this->writes[] = ['op' => 'addSheet', 'sheet' => $sheet, 'address' => ''];
+        $this->grid[$sheet] = [];
+        $this->save();
+    }
+
+    public function writeHeader(string $sheet, string $address, array $values, string $sessionId): void
+    {
+        Guard::assert('header', $sheet, $address);
+        $this->maybeFail();
+        [$r1, $c1, , $c2] = A1::parse($address);
+        $this->writes[] = ['op' => 'writeHeader', 'sheet' => $sheet, 'address' => $address];
+        for ($i = 0; $i <= $c2 - $c1; $i++) $this->setCell($sheet, $r1 - 1, $c1 + $i, $values[0][$i] ?? '');
+        $this->save();
+    }
+
     public function deleteShiftUp(string $sheet, string $address, string $sessionId): void
     {
         Guard::assert('delete', $sheet, $address);
@@ -270,16 +302,42 @@ final class GraphBackend implements WorkbookBackend
     /** @var array<string,string>|null lower-cased trimmed name => real worksheet name */
     private ?array $sheetNames = null;
 
-    /** The real worksheet name: exact for the fixed tabs, case/space-insensitive for Sheet::LOOSE_NAMES. */
-    public function sheetName(string $sheet): string
+    /** lower-cased trimmed name => real name of every tab (read once per request; addSheet refreshes it). */
+    private function sheetNames(): array
     {
-        if (!in_array($sheet, Sheet::LOOSE_NAMES, true)) return $sheet;
         if ($this->sheetNames === null) {
             $this->sheetNames = [];
             $r = $this->request('GET', '/workbook/worksheets?$select=name');
             foreach ($r['value'] ?? [] as $w) $this->sheetNames[strtolower(trim((string) ($w['name'] ?? '')))] = (string) $w['name'];
         }
-        return $this->sheetNames[strtolower(trim($sheet))] ?? throw new UpstreamError("The \"$sheet\" tab was not found in the workbook. Create it (see DEPLOY-20I.md).");
+        return $this->sheetNames;
+    }
+
+    /** The real worksheet name: exact for the fixed tabs, case/space-insensitive for Sheet::LOOSE_NAMES. */
+    public function sheetName(string $sheet): string
+    {
+        if (!in_array($sheet, Sheet::LOOSE_NAMES, true)) return $sheet;
+        return $this->sheetNames()[strtolower(trim($sheet))] ?? throw new UpstreamError("The \"$sheet\" tab was not found in the workbook. Create it (see DEPLOY-20I.md).");
+    }
+
+    public function hasSheet(string $sheet): bool
+    {
+        return isset($this->sheetNames()[strtolower(trim($sheet))]);
+    }
+
+    public function addSheet(string $sheet, string $sessionId): void
+    {
+        Guard::assertAddSheet($sheet);
+        if ($this->hasSheet($sheet)) throw new ConflictError("The \"$sheet\" tab already exists.");
+        // Not idempotent: a blind retry could fail with "name already exists"; the caller re-checks hasSheet first.
+        $this->request('POST', '/workbook/worksheets/add', ['name' => $sheet], $sessionId, false);
+        $this->sheetNames = null;
+    }
+
+    public function writeHeader(string $sheet, string $address, array $values, string $sessionId): void
+    {
+        Guard::assert('header', $sheet, $address);
+        $this->request('PATCH', $this->rangePath($sheet, $address), ['values' => $values], $sessionId);
     }
 
     private function ws(string $sheet): string

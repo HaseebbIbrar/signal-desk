@@ -48,6 +48,8 @@ final class LemlistGuard
         'POST /inbox/labels' => '#^/inbox/labels$#',
         'POST /hooks' => '#^/hooks$#',
         'DELETE /hooks/{id}' => '#^/hooks/' . self::ID . '$#',
+        // BD › Trigger signals: an approved decision maker into the campaign set for that trigger type (Settings), by LinkedIn link
+        'POST /campaigns/{id}/leads' => '#^/campaigns/cam_[A-Za-z0-9]{3,60}/leads$#',
     ];
     /** The only labels the app may create in lemlist. */
     public const LABELS = ['Interested', 'Meeting', 'Not interested', 'Out of office'];
@@ -113,6 +115,12 @@ final class LemlistGuard
             case 'POST /inbox/labels':
                 if (array_keys($body) !== ['labelName'] || !in_array($body['labelName'] ?? null, self::LABELS, true)) throw new ForbiddenWriteError('Refused: only the labels ' . implode(', ', self::LABELS) . ' may be created');
                 break;
+            case 'POST /campaigns/{id}/leads':
+                // one person, by LinkedIn link, with name / company / title and the opener as {{icebreaker}}: no email, phone or other fields
+                $only(['linkedinUrl', 'firstName', 'lastName', 'companyName', 'companyDomain', 'jobTitle', 'icebreaker'], ['linkedinUrl']);
+                if (!is_string($body['linkedinUrl']) || !preg_match('~^https://(www\.)?linkedin\.com/in/[^/?#\s]+/?$~', $body['linkedinUrl'])) throw new ForbiddenWriteError('Refused: POST /campaigns/{id}/leads needs a linkedin.com/in/ link');
+                foreach (array_diff($keys, ['linkedinUrl']) as $k) if (!is_string($body[$k]) || mb_strlen($body[$k]) > ($k === 'icebreaker' ? 2000 : 200)) throw new ForbiddenWriteError("Refused: $k must be short text");
+                break;
             case 'POST /hooks':
             case 'DELETE /hooks/{id}':
                 if (!$setup) throw new ForbiddenWriteError('Refused: webhooks are managed by bin/lemlist-webhook.php only');
@@ -146,9 +154,10 @@ final class LemlistClient
         return $this->request('GET', $path, $query, null);
     }
 
-    public function write(string $method, string $path, array $body): mixed
+    /** $query: only fixed flags set by the app's code (e.g. deduplicate=true), never user input. */
+    public function write(string $method, string $path, array $body, array $query = []): mixed
     {
-        return $this->request($method, $path, [], $body);
+        return $this->request($method, $path, $query, $body);
     }
 
     private function request(string $method, string $path, array $query, ?array $body): mixed

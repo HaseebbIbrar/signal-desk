@@ -12,8 +12,17 @@ final class Sheet
     /** HR track: same A:U layout as the verify tab; approvals go to their own tab with the Decision Makers headers. */
     public const HR = 'Hr signals';
     public const HR_DECISION_MAKERS = 'HR Decision Makers';
+    /** Pre-hiring triggers (BD › Trigger signals): the only tab the app may create, and write its header row (A1:S1) when it is new. */
+    public const TRIGGERS = 'Trigger signals';
     /** Tabs matched ignoring case and surrounding spaces (the master's HR tab is called "Hr signals " with a trailing space). */
-    public const LOOSE_NAMES = [self::HR, self::HR_DECISION_MAKERS];
+    public const LOOSE_NAMES = [self::HR, self::HR_DECISION_MAKERS, self::TRIGGERS];
+    /** "Trigger signals" tab, row 1, A:S, exactly. */
+    public const TRIGGER_HEADERS = [
+        'Date found', 'Company', 'Domain', 'Trigger type', 'Summary', 'Source URL', 'Source date', 'Lag (weeks)', 'Act by',
+        'Relevance', 'Confidence', 'Decision maker name', 'Decision maker title', 'Decision maker LinkedIn', 'Opener',
+        'Status', 'Reviewed by', 'Reviewed at', 'Notes',
+    ];
+    public const TRIGGER_COLS = 19; // A:S
     public const MASTER_FILE_NAME = 'SwooScale Master Data.xlsx';
 
     // Column indexes (0-based) shared by Signals (A:R) and the verify tab (A:U).

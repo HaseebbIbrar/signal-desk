@@ -121,12 +121,44 @@ final class App
         return function_exists('mb_substr') ? mb_substr($v, 0, $max) : substr($v, 0, $max);
     }
 
+    private ?WorkbookBackend $workbook = null;
+
+    private function workbook(): WorkbookBackend
+    {
+        return $this->workbook ??= Config::backend($this->config);
+    }
+
     private function service(): Service
     {
         return $this->service ??= new Service(
-            Config::backend($this->config), $this->config['STORAGE_DIR'], $this->config['TIMEZONE'],
+            $this->workbook(), $this->config['STORAGE_DIR'], $this->config['TIMEZONE'],
             $this->config['WORKBOOK_BACKEND'] === 'graph' ? 60 : 0,
         );
+    }
+
+    private ?TriggerSignals $triggerSvc = null;
+
+    /** BD › Trigger signals: the "Trigger signals" tab, the Signals tab (🔥 Hot, read-only) and lemlist (campaign per trigger type). */
+    private function triggers(): TriggerSignals
+    {
+        return $this->triggerSvc ??= new TriggerSignals($this->workbook(), $this->config['STORAGE_DIR'], $this->config, $this->config['TIMEZONE'],
+            $this->config['WORKBOOK_BACKEND'] === 'graph' ? 60 : 0, $this->service(), Lemlist::client($this->config));
+    }
+
+    /** Running lemlist campaigns for the Trigger signals settings ([] when lemlist is off or not synced yet). */
+    private function triggerCampaigns(): array
+    {
+        if (Lemlist::mode($this->config) === 'off') return [];
+        try {
+            return array_map(fn ($c) => ['id' => $c['id'], 'name' => $c['name']], $this->outreach()->campaigns());
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    private function triggerLimiter(): TriggerLimiter
+    {
+        return new TriggerLimiter($this->config['STORAGE_DIR'] . '/trigger-limits.json');
     }
 
     private function auth(): Auth
@@ -227,6 +259,8 @@ final class App
                     ),
                     'verified' => $this->service()->verifiedView(),
                     'hr' => $this->service()->verifiedView('hr'),
+                    'triggers' => $this->triggers()->view() + ['campaigns' => $this->triggerCampaigns()],
+                    'triggers/count' => ['new' => $this->triggers()->newCount()],
                     'outreach' => $this->outreachView($user['email']),
                     'outreach/leads' => $this->outreach()->leads($this->outreachIds(), [
                         'status' => self::str($_GET['status'] ?? '', 40), 'campaign' => self::str($_GET['campaign'] ?? '', 64), 'track' => self::str($_GET['track'] ?? '', 4),
@@ -383,6 +417,29 @@ final class App
                 'hr/add-decision-maker' => $s->addDecisionMaker($row, $job, $body['link'] ?? null, $user['email'], 'hr'),
                 'hr/approve' => $s->approve($row, $job, $user, 'hr'),
                 'hr/undo-approve' => $s->undoApprove($row, $job, $user['email'], 'hr'),
+                // BD › Trigger signals ("Trigger signals" tab; lemlist only on Approve with a campaign set and LEMLIST_WRITES on)
+                'triggers/import-bulk' => (function () use ($body, $user) {
+                    $this->triggerLimiter()->hit($user['email'], 'import');
+                    @set_time_limit(300);
+                    return $this->triggers()->import(is_string($body['json'] ?? null) ? $body['json'] : '', $user);
+                })(),
+                'triggers/review' => (function () use ($body, $user, $row) {
+                    $this->triggerLimiter()->hit($user['email'], 'review');
+                    return $this->triggers()->review($row, $body['key'] ?? null, self::str($body['action'] ?? '', 10), $body['reason'] ?? null, $user);
+                })(),
+                'triggers/linkedin' => (function () use ($body, $user, $row) {
+                    $this->triggerLimiter()->hit($user['email'], 'review');
+                    return $this->triggers()->saveLinkedIn($row, $body['key'] ?? null, $body['link'] ?? null, $user);
+                })(),
+                'triggers/approve' => (function () use ($body, $user, $row) {
+                    if (($body['confirm'] ?? false) !== true) throw new ValidationError('Confirm the approval first.');
+                    $this->triggerLimiter()->hit($user['email'], 'approve');
+                    return $this->triggers()->approve($row, $body['key'] ?? null, $user);
+                })(),
+                'triggers/settings' => (function () use ($body, $user) {
+                    $this->triggerLimiter()->hit($user['email'], 'settings');
+                    return ['settings' => $this->triggers()->saveSettings($body['campaigns'] ?? null, array_column($this->triggerCampaigns(), 'id'), $user['email'])];
+                })(),
                 default => throw new NotFoundError('Unknown API route'),
             };
             $this->json($data);
@@ -665,7 +722,7 @@ final class Views
             foreach ($subs as $p) {
                 $on = $p === $page;
                 $subRow .= '<a href="' . Nav::PAGES[$p][1] . '" class="sd-sub-tab' . ($on ? ' sd-sub-tab-on' : '') . '"' . ($on ? ' aria-current="page"' : '') . ' data-sub="' . $p . '">'
-                    . self::e(Nav::PAGES[$p][2]) . ($current === 'calls' ? ' <span class="sd-sub-count" data-count="' . $p . '"></span>' : '') . '</a>';
+                    . self::e(Nav::PAGES[$p][2]) . ($current === 'calls' || $p === 'triggers' ? ' <span class="sd-sub-count" data-count="' . $p . '"></span>' : '') . '</a>';
             }
             $subRow .= '</div></nav>';
         }

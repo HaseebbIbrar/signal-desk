@@ -12,6 +12,7 @@ final class Nav
         'signals' => ['bd', '/bd/signals', 'Signals'],
         'verified' => ['bd', '/bd/verified', 'Verified'],
         'hr' => ['bd', '/bd/hr', 'HR signals'],
+        'triggers' => ['bd', '/bd/triggers', 'Trigger signals'],
         'searches' => ['sourcing', '/sourcing/searches', 'Searches'],
         'newsearch' => ['sourcing', '/sourcing/new', 'New search'],
         'research' => ['sourcing', '/sourcing/research', 'LinkedIn research'],
@@ -24,7 +25,7 @@ final class Nav
     ];
     /** top tab => [label, pages in order, needs] */
     public const TOPS = [
-        'bd' => ['Business Development', ['signals', 'verified', 'hr'], null],
+        'bd' => ['Business Development', ['signals', 'verified', 'hr', 'triggers'], null],
         'sourcing' => ['Candidate Sourcing', ['searches', 'newsearch', 'research', 'sourcingsettings'], null],
         'dashboard' => ['Dashboard', ['dashboard'], 'lemlist'],
         'calls' => ['Calls', ['calls', 'manual'], 'lemlist'],

@@ -466,6 +466,15 @@ final class MockLemlist
         }
         $r = $this->callsTab($method, $path, $q, $b, $ok);
         if ($r !== null) { $this->save(); return $r; }
+        if ($method === 'POST' && preg_match('~^/campaigns/([^/]+)/leads$~', $path, $m)) { // BD › Trigger signals: add one lead by LinkedIn link
+            if (!in_array($m[1], array_column($this->campaigns, '_id'), true)) return $ok(['error' => 'Campaign not found'], 404);
+            foreach ($this->leads[$m[1]] ?? [] as $l) if (($l['linkedinUrl'] ?? '') === ($b['linkedinUrl'] ?? '')) return $ok(['error' => 'Lead already in the campaign'], 409);
+            $id = 'lea_t' . substr(md5($m[1] . ($b['linkedinUrl'] ?? '')), 0, 10);
+            $this->leads[$m[1]][] = ['_id' => $id, 'campaignId' => $m[1], 'linkedinUrl' => $b['linkedinUrl'] ?? '', 'firstName' => $b['firstName'] ?? '', 'lastName' => $b['lastName'] ?? '',
+                'companyName' => $b['companyName'] ?? '', 'jobTitle' => $b['jobTitle'] ?? '', 'contactId' => 'ctc_t' . substr($id, 5), 'lastState' => 'scanned', 'status' => 'review',
+                'createdAt' => gmdate('Y-m-d\TH:i:s.000\Z')];
+            return $ok(['_id' => $id, 'campaignId' => $m[1]]);
+        }
         if ($method === 'POST' && $path === '/hooks') {
             foreach ($this->hooks as $h) if ($h['targetUrl'] === ($b['targetUrl'] ?? '')) return $ok(['error' => 'A webhook with this targetUrl already exists'], 409);
             $id = 'hok_' . substr(md5((string) ($b['targetUrl'] ?? '')), 0, 12);
