@@ -259,8 +259,8 @@ final class App
                     ),
                     'verified' => $this->service()->verifiedView(),
                     'hr' => $this->service()->verifiedView('hr'),
-                    'triggers' => $this->triggers()->view() + ['campaigns' => $this->triggerCampaigns()],
-                    'triggers/count' => ['new' => $this->triggers()->newCount()],
+                    'triggers', 'vtriggers' => $this->triggers()->view() + ['campaigns' => $this->triggerCampaigns()],
+                    'triggers/count' => $this->triggers()->badgeCounts(),
                     'outreach' => $this->outreachView($user['email']),
                     'outreach/leads' => $this->outreach()->leads($this->outreachIds(), [
                         'status' => self::str($_GET['status'] ?? '', 40), 'campaign' => self::str($_GET['campaign'] ?? '', 64), 'track' => self::str($_GET['track'] ?? '', 4),
@@ -427,9 +427,9 @@ final class App
                     $this->triggerLimiter()->hit($user['email'], 'review');
                     return $this->triggers()->review($row, $body['key'] ?? null, self::str($body['action'] ?? '', 10), $body['reason'] ?? null, $user);
                 })(),
-                'triggers/linkedin' => (function () use ($body, $user, $row) {
+                'triggers/decision-maker' => (function () use ($body, $user, $row) {
                     $this->triggerLimiter()->hit($user['email'], 'review');
-                    return $this->triggers()->saveLinkedIn($row, $body['key'] ?? null, $body['link'] ?? null, $user);
+                    return $this->triggers()->saveDecisionMaker($row, $body['key'] ?? null, $body['name'] ?? null, $body['title'] ?? null, $body['link'] ?? null, $user);
                 })(),
                 'triggers/approve' => (function () use ($body, $user, $row) {
                     if (($body['confirm'] ?? false) !== true) throw new ValidationError('Confirm the approval first.');
@@ -722,7 +722,7 @@ final class Views
             foreach ($subs as $p) {
                 $on = $p === $page;
                 $subRow .= '<a href="' . Nav::PAGES[$p][1] . '" class="sd-sub-tab' . ($on ? ' sd-sub-tab-on' : '') . '"' . ($on ? ' aria-current="page"' : '') . ' data-sub="' . $p . '">'
-                    . self::e(Nav::PAGES[$p][2]) . ($current === 'calls' || $p === 'triggers' ? ' <span class="sd-sub-count" data-count="' . $p . '"></span>' : '') . '</a>';
+                    . self::e(Nav::PAGES[$p][2]) . ($current === 'calls' || $p === 'triggers' || $p === 'vtriggers' ? ' <span class="sd-sub-count" data-count="' . $p . '"></span>' : '') . '</a>';
             }
             $subRow .= '</div></nav>';
         }

@@ -451,7 +451,10 @@ Date Verified	Verified By	Date Found	Company	Domain	Job Title	Role Group	Role Su
 
 ## Trigger signals (Business Development › Trigger signals)
 
-Pre-hiring triggers (not job posts), researched weekly by a Claude task. The task pastes its results as JSON into **+ Add sweep results** on the page (URL `/bd/triggers`). The sub-tab shows how many triggers have status **New**.
+Pre-hiring triggers (not job posts), researched weekly by a Claude task. Two sub-tabs on the same sheet tab; the Status column decides where a row shows:
+
+- **Trigger signals** (`/bd/triggers`): Status New only. Verify (the card moves to Verified triggers) or Reject with a reason. Rejected rows are hidden; "Show rejected" shows them (they can be re-opened with Verify). The weekly Claude task pastes its JSON into **+ Add sweep results** here. Badge: New.
+- **Verified triggers** (`/bd/verified-triggers`): Status Verified, Approved or In lemlist. Filter: Waiting for decision maker (Verified, no LinkedIn), Ready to approve (Verified with a LinkedIn), Approved, All; default Waiting + Ready. Decision maker name, title and LinkedIn with Save (columns L-N). Approve appears only once a LinkedIn is saved. Back to New undoes a verify; Reject is still possible. Settings (lemlist campaign per trigger type) is on this sub-tab. Badge: Verified without a decision maker LinkedIn.
 
 **Data:** the tab **Trigger signals** in the master workbook. You do not need to create it: the first import creates the tab and writes its header row (A1:S1). This is the only tab the app ever creates, and the only header row it ever writes, and only while row 1 is empty. If the tab exists with a different header row, nothing is written and the page says which cell is wrong. Columns, exactly:
 
@@ -461,7 +464,7 @@ Date found	Company	Domain	Trigger type	Summary	Source URL	Source date	Lag (weeks
 
 - **Trigger types** (fixed list): New tech leader, Leader departure, Recruiter departure, Funding, Acquisition/M&A, Expansion/new office, Product launch, Contract win, Regulatory (NIS2/DORA/other), Hiring intent post, Team departures, Growth guidance.
 - **Status**: New, Verified, Rejected, Approved, In lemlist.
-- **What the app writes on this tab:** imported rows (A:S, Status New), column N (decision maker LinkedIn), P:R (Status, Reviewed by, Reviewed at), and P:S on a reject (the reason is added to Notes). It never clears or deletes rows. It never writes the Signals tab, or S/T/U of the verify tabs.
+- **What the app writes on this tab:** imported rows (A:S, Status New), L:N (decision maker name, title, LinkedIn), P:R (Status, Reviewed by, Reviewed at), and P:S on a reject (the reason is added to Notes). It never clears or deletes rows. It never writes the Signals tab, or S/T/U of the verify tabs.
 - **Import JSON fields** (snake_case; camelCase also works):
   - Required: `company`, `trigger_type`, `summary`, `source_url`, `relevance` (High/Medium/Low), `confidence` (High/Low).
   - Optional: `domain`, `source_date`, `lag_weeks` (e.g. "4-12"), `act_by`, `dm_name`, `dm_title`, `dm_linkedin`, `opener`, `notes`, `date_found` (default today).

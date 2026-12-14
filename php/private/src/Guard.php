@@ -57,7 +57,7 @@ final class Guard
             'clear' => ['A:Q'],
         ],
         Sheet::TRIGGERS => [
-            'values' => ['A:S', 'N:N', 'P:R', 'P:S'],
+            'values' => ['A:S', 'L:N', 'N:N', 'P:R', 'P:S'],
             'format' => ['A:S', 'R:R'],
             'header' => ['A:S'],
         ],

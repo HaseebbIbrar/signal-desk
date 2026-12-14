@@ -2683,17 +2683,23 @@
       dm_name: "Alex Example", dm_title: "CIO", dm_linkedin: "https://www.linkedin.com/in/alex-example", opener: "Congratulations on the new CIO role…" }], null, 1)
   ].join("\n");
 
-  function setTriggerCount(n) {
-    var el = document.querySelector('.sd-sub-count[data-count="triggers"]');
-    if (el) { el.textContent = n > 0 ? String(n) : ""; el.title = n > 0 ? n + " new trigger" + (n === 1 ? "" : "s") : ""; }
+  function setTriggerCount(c) {
+    [["triggers", c.new, " new trigger"], ["vtriggers", c.waiting, " verified trigger"]].forEach(function (x) {
+      var el = document.querySelector('.sd-sub-count[data-count="' + x[0] + '"]');
+      var n = x[1] || 0;
+      if (el) { el.textContent = n > 0 ? String(n) : ""; el.title = n > 0 ? n + x[2] + (n === 1 ? "" : "s") + (x[0] === "vtriggers" ? " waiting for a decision maker" : "") : ""; }
+    });
   }
   function refreshTriggerCount() {
-    if (!document.querySelector('.sd-sub-count[data-count="triggers"]') || page === "triggers") return;
-    api("/api/triggers/count").then(function (d) { setTriggerCount(d.new); }, function () { /* the badge is a convenience */ });
+    if (!document.querySelector('.sd-sub-count[data-count="triggers"]') || page === "triggers" || page === "vtriggers") return;
+    api("/api/triggers/count").then(setTriggerCount, function () { /* the badge is a convenience */ });
   }
 
-  function triggersPage() {
-    var st = { v: null, loading: true, error: null, busy: null, notice: null, type: "", status: "open", rel: "", q: "", open: {}, msg: {}, importRes: null };
+  // mode "new": BD › Trigger signals (Status New; rejected behind "Show rejected"; + Add sweep results).
+  // mode "verified": BD › Verified triggers (Verified / Approved; decision maker L-N; Approve; Back to New; Settings).
+  function triggersPage(mode) {
+    var V = mode === "verified";
+    var st = { v: null, loading: true, error: null, busy: null, notice: null, type: "", stage: "pending", showRejected: false, rel: "", q: "", open: {}, msg: {}, importRes: null };
     var header = h("section", { class: "space-y-3 rounded-2xl border border-line bg-card/80 p-3" });
     var msgs = h("div", { class: "space-y-2" });
     var tools = h("div", { class: "space-y-2" });
@@ -2704,7 +2710,7 @@
     function load() {
       st.loading = true; st.error = null; renderMsgs();
       return api("/api/triggers", { onBusy: function (n) { st.busy = busyText(n); renderMsgs(); } })
-        .then(function (v) { st.v = v; setTriggerCount(v.counts.New); }, function (e) { st.error = e.message; })
+        .then(function (v) { st.v = v; setTriggerCount(v.stages); }, function (e) { st.error = e.message; })
         .then(function () { st.loading = false; render(); });
     }
     function campaignName(id) {
@@ -2716,7 +2722,8 @@
       return (st.v ? st.v.items : []).filter(function (t) {
         if (st.type && t.type !== st.type) return false;
         if (st.rel && t.relevance !== st.rel) return false;
-        if (st.status === "open" ? (t.status !== "New" && t.status !== "Verified") : (st.status && t.status !== st.status)) return false;
+        if (V ? !(st.stage === "pending" ? (t.stage === "waiting" || t.stage === "ready") : st.stage === "all" ? (t.stage === "waiting" || t.stage === "ready" || t.stage === "approved") : t.stage === st.stage)
+          : !(t.stage === "new" || (st.showRejected && t.stage === "rejected"))) return false;
         return !q || t.company.toLowerCase().indexOf(q) >= 0 || (t.domain || "").toLowerCase().indexOf(q) >= 0;
       });
     }
@@ -2728,16 +2735,21 @@
     function renderHeader() {
       clear(header);
       var v = st.v;
-      var c = v ? v.counts : {};
-      header.appendChild(h("div", null, h("h1", { class: "text-lg font-semibold", text: "Trigger signals" }),
-        h("p", { class: "text-sm text-white/70" }, v ? [h("strong", { class: "text-pink-soft", text: String(c.New) }), " new · ", h("strong", { class: "text-white", text: String(c.Verified) }), " verified · ",
-          h("strong", { class: "text-ok", text: String(c.Approved + c["In lemlist"]) }), " approved · ", String(c.Rejected) + " rejected",
-          v.duplicates ? " · " + v.duplicates + " duplicate row" + (v.duplicates === 1 ? "" : "s") + " hidden" : ""] : ["Pre-hiring triggers (not job posts), researched weekly."])));
+      var c = v ? v.stages : {};
+      var dup = v && v.duplicates ? " · " + v.duplicates + " duplicate row" + (v.duplicates === 1 ? "" : "s") + " hidden" : "";
+      header.appendChild(h("div", null, h("h1", { class: "text-lg font-semibold", text: V ? "Verified triggers" : "Trigger signals" }),
+        h("p", { class: "text-sm text-white/70" }, !v ? [V ? "Verified triggers: find the decision maker, then approve." : "Pre-hiring triggers (not job posts), researched weekly."]
+          : V ? [h("strong", { class: "text-pink-soft", text: String(c.waiting) }), " waiting for a decision maker · ", h("strong", { class: "text-white", text: String(c.ready) }), " ready to approve · ",
+            h("strong", { class: "text-ok", text: String(c.approved) }), " approved", dup]
+          : [h("strong", { class: "text-pink-soft", text: String(c.new) }), " new · ", String(c.waiting + c.ready) + " verified (see Verified triggers) · " + c.rejected + " rejected", dup])));
       if (!v) return;
+      var showSel = V ? select("Show", st.stage, [["pending", "Waiting + Ready to approve"], ["waiting", "Waiting for decision maker"], ["ready", "Ready to approve"], ["approved", "Approved"], ["all", "All"]], function (x) { st.stage = x; })
+        : h("label", { class: "sd-t-filter sd-t-check" }, h("input", { type: "checkbox", checked: st.showRejected, onchange: function (e) { st.showRejected = e.target.checked; renderList(); } }),
+          h("span", { class: "text-sm text-white/80", text: "Show rejected (" + c.rejected + ")" }));
       header.appendChild(h("div", { class: "sd-t-filters" },
         select("Trigger type", st.type, [["", "All types"]].concat(v.types.map(function (t) { return [t, t]; })), function (x) { st.type = x; }),
-        select("Status", st.status, [["open", "Open (New + Verified)"], ["", "All"]].concat(v.statuses.map(function (s) { return [s, s]; })), function (x) { st.status = x; }),
-        select("Relevance", st.rel, [["", "All"]].concat(v.relevance.map(function (r) { return [r, r]; })), function (x) { st.rel = x; })));
+        select("Relevance", st.rel, [["", "All"]].concat(v.relevance.map(function (r) { return [r, r]; })), function (x) { st.rel = x; }),
+        showSel));
       header.appendChild(h("input", { class: fieldClass, type: "search", placeholder: "Search company…", value: st.q, "aria-label": "Search company",
         oninput: function (e) { st.q = e.target.value; renderList(); } }));
     }
@@ -2806,8 +2818,7 @@
             : "Approve adds the decision maker to the campaign set for the trigger type (status In lemlist)" + (v.writesOn ? "." : ". LEMLIST_WRITES is off: preview only, nothing is sent and the status becomes Approved.") + " No campaign: status Approved."
               + ((v.campaigns || []).length ? "" : " No running lemlist campaigns are synced yet (the lemlist sync runs every 15 minutes).") }),
           h("div", { class: "sd-t-settings" }, rows), save, setMsg));
-      tools.appendChild(add);
-      tools.appendChild(settings);
+      tools.appendChild(V ? settings : add);
     }
 
     // ---------------------------------------------------------- one trigger
@@ -2815,7 +2826,12 @@
       clear(box);
       return api("/api/triggers/" + route, { method: "POST", body: Object.assign({ row: t.row, key: t.key }, body),
         onBusy: function (n) { clear(box); if (n) box.appendChild(notice("busy", busyText(n))); } })
-        .then(function (r) { st.msg[t.key] = r.message ? { kind: r.trigger === "In lemlist" ? "ok" : "warn", text: r.message } : null; return load(); }, function (e) {
+        .then(function (r) {
+          st.msg[t.key] = r.message ? { kind: r.trigger === "In lemlist" ? "ok" : "warn", text: r.message } : null;
+          var moved = { Verified: V ? null : "Moved to Verified triggers", New: V ? "Moved back to Trigger signals" : null, Rejected: "Rejected: hidden (\"Show rejected\" on Trigger signals)" }[r.trigger];
+          if (moved && r.status === "saved") st.notice = { kind: "ok", text: t.company + " · " + t.type + ": " + moved + "." };
+          return load();
+        }, function (e) {
           clear(box);
           box.appendChild(notice("error", e.message));
           if (e.code === "ROW_CHANGED") box.appendChild(h("button", { type: "button", class: "sd-btn-secondary mt-1", onclick: load, text: "Refresh" }));
@@ -2842,10 +2858,9 @@
         b.addEventListener("click", function () { b.disabled = true; fn().then(null, function () { b.disabled = false; }); });
         return b;
       }
-      if (t.status === "New" || t.status === "Rejected") acts.appendChild(act(t.status === "Rejected" ? "Verify (re-open)" : "✓ Verify", "sd-btn sd-btn-on", function () { return post(t, "review", { action: "verify" }, box); }));
-      if (t.status === "Verified") {
-        acts.appendChild(act("✓ Approve decision maker", "sd-btn-approve", function () {
-          if (!t.dmLinkedin) { clear(box); box.appendChild(notice("error", "Add the decision maker's LinkedIn first.")); return Promise.reject(new Error("no link")); }
+      if (!V && (t.status === "New" || t.status === "Rejected")) acts.appendChild(act(t.status === "Rejected" ? "Verify (re-open)" : "✓ Verify", "sd-btn sd-btn-on", function () { return post(t, "review", { action: "verify" }, box); }));
+      if (V && t.status === "Verified") {
+        if (t.dmLinkedin) acts.appendChild(act("✓ Approve decision maker", "sd-btn-approve", function () {
           var push = campaign && st.v.lemlist && st.v.writesOn;
           var text = push ? "Add " + (t.dmName || "this decision maker") + " to the lemlist campaign \"" + campaignName(campaign) + "\" (set for " + t.type + ")? lemlist starts that campaign's sequence for them."
             : "Mark " + (t.dmName || "this decision maker") + " Approved? Nothing is sent: " + (!campaign ? "no lemlist campaign is set for " + t.type + " in Settings." : !st.v.lemlist ? "lemlist is not configured." : "LEMLIST_WRITES is off (preview mode).");
@@ -2854,8 +2869,10 @@
             return post(t, "approve", { confirm: true }, box);
           });
         }));
+        else acts.appendChild(h("span", { class: "text-xs text-white/50", text: "Approve appears once the decision maker LinkedIn is saved." }));
+        acts.appendChild(act("↩ Back to New", "sd-btn-secondary", function () { return post(t, "review", { action: "unverify" }, box); }));
       }
-      if (t.status === "New" || t.status === "Verified") {
+      if ((!V && t.status === "New") || (V && t.status === "Verified")) {
         var reason = h("input", { class: fieldClass, type: "text", maxlength: "300", placeholder: "Reason (goes to Notes)", "aria-label": "Reject reason for " + t.company });
         var rej = h("button", { type: "button", class: "sd-btn", text: "Reject" });
         rej.addEventListener("click", function () {
@@ -2866,22 +2883,23 @@
         acts.appendChild(h("details", { class: "sd-t-reject" }, h("summary", { class: "sd-btn-secondary", text: "Reject…" }), h("div", { class: "mt-2 flex gap-2" }, reason, rej)));
       }
 
-      var liEdit = null;
-      if (!approved && t.status !== "Rejected") {
+      // Decision maker: read-only on Trigger signals; name / title / LinkedIn + Save (L-N) on Verified triggers
+      var dmEdit = null;
+      if (V && t.status === "Verified") {
+        var nameIn = h("input", { class: fieldClass, type: "text", maxlength: "120", value: t.dmName, placeholder: "Name", "aria-label": "Decision maker name for " + t.company });
+        var titleIn = h("input", { class: fieldClass, type: "text", maxlength: "200", value: t.dmTitle, placeholder: "Title", "aria-label": "Decision maker title for " + t.company });
         var liIn = h("input", { class: fieldClass, type: "url", inputmode: "url", autocapitalize: "off", spellcheck: "false", value: t.dmLinkedin, placeholder: "https://www.linkedin.com/in/…",
           "aria-label": "Decision maker LinkedIn for " + t.company });
-        var liBtn = h("button", { type: "button", class: "sd-btn-secondary shrink-0", text: "Save" });
-        liBtn.addEventListener("click", function () {
+        var dmBtn = h("button", { type: "button", class: "sd-btn sd-btn-on shrink-0", text: "Save" });
+        dmBtn.addEventListener("click", function () {
           var raw = liIn.value.trim();
           var r = raw ? normaliseLinkedIn(raw) : { ok: true, url: "" };
           if (!r.ok || (raw && r.url.indexOf("/in/") < 0)) { clear(box); box.appendChild(notice("error", r.ok ? "Use a linkedin.com/in/… profile link." : r.error)); return; }
           if (!raw && t.dmLinkedin && !window.confirm("Clear the decision maker LinkedIn (column N) for " + t.company + "?")) return;
-          liBtn.disabled = true;
-          post(t, "linkedin", { link: r.url }, box).then(null, function () { liBtn.disabled = false; });
+          dmBtn.disabled = true;
+          post(t, "decision-maker", { name: nameIn.value.trim(), title: titleIn.value.trim(), link: r.url }, box).then(null, function () { dmBtn.disabled = false; });
         });
-        liEdit = h("details", { class: "group", open: !t.dmLinkedin && t.status === "Verified" },
-          h("summary", { class: "text-sm text-white/60 hover:text-white", text: t.dmLinkedin ? "▸ Edit decision maker LinkedIn" : "▸ Add decision maker LinkedIn" }),
-          h("div", { class: "mt-2 flex gap-2" }, liIn, liBtn));
+        dmEdit = h("div", { class: "sd-t-dmform" }, nameIn, titleIn, liIn, dmBtn);
       }
 
       var copyBtn = h("button", { type: "button", class: "sd-btn-secondary sd-t-copy", text: "Copy" });
@@ -2908,7 +2926,7 @@
           h("p", { class: "text-sm" }, h("span", { class: "text-white/50", text: "Decision maker: " }),
             t.dmName || t.dmTitle ? h("span", { class: "text-white/90", text: [t.dmName, t.dmTitle].filter(Boolean).join(", ") }) : h("span", { class: "text-white/50", text: "not found yet" }),
             li ? h("a", { href: li, target: "_blank", rel: "noopener noreferrer", class: "sd-t-li text-pink-soft hover:underline", text: "LinkedIn ↗" }) : null),
-          liEdit),
+          dmEdit),
         t.opener ? h("div", { class: "sd-t-opener" }, h("p", { class: "min-w-0 flex-1 whitespace-pre-line text-sm text-white/85", text: t.opener }), copyBtn) : null,
         t.notes ? h("p", { class: "mt-2 whitespace-pre-line text-xs text-white/60", text: "Notes: " + t.notes }) : null,
         m ? h("div", { class: "mt-2" }, notice(m.kind, m.text, function () { st.msg[t.key] = null; renderList(); })) : null,
@@ -2920,7 +2938,8 @@
       clear(list);
       if (!st.v) return;
       var items = shown();
-      if (!items.length) { list.appendChild(h("li", { class: "rounded-2xl border border-line bg-card/60 p-4 text-sm text-white/60", text: st.v.items.length ? "No triggers match these filters." : "No triggers yet." })); return; }
+      if (!items.length) { list.appendChild(h("li", { class: "rounded-2xl border border-line bg-card/60 p-4 text-sm text-white/60",
+        text: !st.v.items.length ? "No triggers yet." : V ? "No verified triggers match these filters." : "No new triggers match these filters. Verified ones are on Verified triggers." })); return; }
       items.forEach(function (t) { list.appendChild(card(t)); });
     }
     function render() { renderHeader(); renderMsgs(); renderTools(); renderList(); }
@@ -2931,7 +2950,8 @@
   if (page === "signals") signalsPage();
   else if (page === "verified") verifiedPage();
   else if (page === "hr") verifiedPage(HR_CFG);
-  else if (page === "triggers") triggersPage();
+  else if (page === "triggers") triggersPage("new");
+  else if (page === "vtriggers") triggersPage("verified");
   else if (page === "dashboard") outreachPage();
   else if (page === "calls" || page === "manual" || page === "inbox") callsPage(page);
   else if (page === "searches") sourcingSearchesPage();

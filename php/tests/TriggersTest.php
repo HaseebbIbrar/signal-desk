@@ -172,17 +172,71 @@ test('trigger signals review: Verify / Reject (reason -> Notes) write P:R / P:S 
     eq([], t_trig_writes($b, Sheet::SIGNALS));
 });
 
-test('trigger signals: edit the decision maker LinkedIn (column N only); not once approved', function () {
+test('trigger signals: the decision maker (L name, M title, N LinkedIn) is saved in one write of L:N, read back; not on rejected or approved triggers', function () {
     [$b, $t] = t_trig();
     $u = ['email' => 'jp@example.test', 'name' => 'JP'];
     $p = t_trig_item($t, 'Placeholder Cloud SRL');
-    throws(fn () => $t->saveLinkedIn($p['row'], $p['key'], 'https://example.com/ari', $u), ValidationError::class, 'linkedin.com');
-    throws(fn () => $t->saveLinkedIn($p['row'], $p['key'], 'https://www.linkedin.com/company/x', $u), ValidationError::class);
-    $r = $t->saveLinkedIn($p['row'], $p['key'], 'linkedin.com/in/ari-placeholder/', $u);
-    eq('https://www.linkedin.com/in/ari-placeholder', $r['link']);
-    eq(['patchValues N' . $p['row']], t_trig_writes($b));
+    throws(fn () => $t->saveDecisionMaker($p['row'], $p['key'], 'Ari', 'COO', 'https://example.com/ari', $u), ValidationError::class, 'linkedin.com');
+    throws(fn () => $t->saveDecisionMaker($p['row'], $p['key'], 'Ari', 'COO', 'https://www.linkedin.com/company/x', $u), ValidationError::class);
+    throws(fn () => $t->saveDecisionMaker($p['row'], $p['key'], str_repeat('a', 121), 'COO', '', $u), ValidationError::class, 'too long');
+    eq([], $b->writes, 'refused before any write');
+    $t->review($p['row'], $p['key'], 'verify', null, $u);
+    $r = $t->saveDecisionMaker($p['row'], $p['key'], '  Robin   Example ', 'CTO', 'linkedin.com/in/robin-example/', $u);
+    eq(['https://www.linkedin.com/in/robin-example', 'ready'], [$r['link'], $r['stage']]);
+    eq('patchValues L' . $p['row'] . ':N' . $p['row'], t_trig_writes($b)[2]);
+    $g = $b->grid[Sheet::TRIGGERS][$p['row'] - 1];
+    eq(['Robin Example', 'CTO', 'https://www.linkedin.com/in/robin-example', 'Verified'], [$g[11], $g[12], $g[13], $g[15]], 'L, M, N saved; status unchanged');
+    eq('ready', t_trig_item($t, 'Placeholder Cloud SRL')['stage'], 'with a LinkedIn: Ready to approve');
+    $t->saveDecisionMaker($p['row'], $p['key'], '=HYPERLINK("x")', '', '', $u);
+    $g = $b->grid[Sheet::TRIGGERS][$p['row'] - 1];
+    eq(['=HYPERLINK("x")', '', ''], [$g[11], $g[12], $g[13]], 'a formula-looking name is written with a leading apostrophe (kept as text, not run); empty clears');
+    eq('waiting', t_trig_item($t, 'Placeholder Cloud SRL')['stage'], 'LinkedIn cleared: back to Waiting for decision maker');
     $mssp = t_trig_item($t, 'Sample MSSP BV');
-    throws(fn () => $t->saveLinkedIn($mssp['row'], $mssp['key'], 'https://www.linkedin.com/in/x', $u), ConflictError::class, 'already Approved');
+    throws(fn () => $t->saveDecisionMaker($mssp['row'], $mssp['key'], 'X', 'Y', 'https://www.linkedin.com/in/x', $u), ConflictError::class, 'already Approved');
+    $ir = t_trig_item($t, 'Imaginary Retail Group');
+    throws(fn () => $t->saveDecisionMaker($ir['row'], $ir['key'], 'X', 'Y', '', $u), ConflictError::class, 'rejected');
+    ok(!str_contains(json_encode($GLOBALS['__events']), 'robin-example') && !str_contains(json_encode($GLOBALS['__events']), 'Robin'), 'audit: no names or links');
+});
+
+test('trigger signals: the two lists: Verify moves New -> Verified triggers, Back to New undoes it, Reject hides it from both; stages and the two badges', function () {
+    [$b, $t] = t_trig();
+    $u = ['email' => 'jp@example.test', 'name' => 'JP'];
+    $stages = fn () => array_column($t->view()['items'], 'stage', 'company');
+    eq(['Placeholder Cloud SRL' => 'new', 'Fictional Robotics BV' => 'new', 'Example Logistics NV' => 'new', 'Imaginary Retail Group' => 'rejected',
+        'Demo Bank SA' => 'ready', 'Sample MSSP BV' => 'approved'], $stages());
+    eq(['new' => 3, 'waiting' => 0, 'ready' => 1, 'approved' => 1, 'rejected' => 1], $t->view()['stages']);
+    eq(['new' => 3, 'waiting' => 0], $t->badgeCounts(), 'badges: Trigger signals = New, Verified triggers = Verified without a decision maker');
+    // Verify: leaves Trigger signals, shows on Verified triggers as Waiting for decision maker (no LinkedIn yet)
+    $fr = t_trig_item($t, 'Fictional Robotics BV');
+    eq('Verified', $t->review($fr['row'], $fr['key'], 'verify', null, $u)['trigger']);
+    eq('waiting', $stages()['Fictional Robotics BV']);
+    eq(['new' => 2, 'waiting' => 1], $t->badgeCounts());
+    // Approve only with a decision maker LinkedIn
+    throws(fn () => $t->approve($fr['row'], $fr['key'], $u), ValidationError::class, 'LinkedIn');
+    // Back to New (undo the verify): P:R only, status New again
+    $n = count($b->writes);
+    $r = $t->review($fr['row'], $fr['key'], 'unverify', null, $u);
+    eq(['saved', 'New'], [$r['status'], $r['trigger']]);
+    eq(['patchValues P' . $fr['row'] . ':R' . $fr['row'], 'patchNumberFormat R' . $fr['row']], array_slice(t_trig_writes($b), $n));
+    eq('new', $stages()['Fictional Robotics BV']);
+    eq(['new' => 3, 'waiting' => 0], $t->badgeCounts());
+    eq('already', $t->review($fr['row'], $fr['key'], 'unverify', null, $u)['status'], 'already New');
+    $ir = t_trig_item($t, 'Imaginary Retail Group');
+    throws(fn () => $t->review($ir['row'], $ir['key'], 'unverify', null, $u), ConflictError::class, 'Only a Verified trigger');
+    $mssp = t_trig_item($t, 'Sample MSSP BV');
+    throws(fn () => $t->review($mssp['row'], $mssp['key'], 'unverify', null, $u), ConflictError::class, 'Already Approved');
+    throws(fn () => $t->review($fr['row'], $fr['key'], 'promote', null, $u), ValidationError::class);
+    // Reject from Verified triggers: hidden from both lists (rejected stage)
+    $bank = t_trig_item($t, 'Demo Bank SA');
+    $t->review($bank['row'], $bank['key'], 'reject', 'Programme cancelled', $u);
+    eq('rejected', $stages()['Demo Bank SA']);
+    // Approve from Ready: approved stage
+    $el = t_trig_item($t, 'Example Logistics NV');
+    $t->review($el['row'], $el['key'], 'verify', null, $u);
+    eq('ready', $stages()['Example Logistics NV'], 'verified with a LinkedIn from the sweep: Ready to approve');
+    eq('Approved', $t->approve($el['row'], $el['key'], $u)['trigger']);
+    eq('approved', $stages()['Example Logistics NV']);
+    eq([], t_trig_writes($b, Sheet::SIGNALS));
 });
 
 test('trigger signals approve: Verified + LinkedIn needed; no campaign or LEMLIST_WRITES off = Approved (nothing sent); with a campaign = In lemlist, once', function () {
@@ -219,7 +273,7 @@ test('trigger signals approve: Verified + LinkedIn needed; no campaign or LEMLIS
     // the same person for the same campaign on another trigger: never pushed twice
     $t2->saveSettings(['Regulatory (NIS2/DORA/other)' => 'cam_it000001', 'Funding' => 'cam_it000001'], [], 'jp@example.test');
     $fr = t_trig_item($t2, 'Fictional Robotics BV');
-    $t2->saveLinkedIn($fr['row'], $fr['key'], 'https://www.linkedin.com/in/example-ict-risk', $u);
+    $t2->saveDecisionMaker($fr['row'], $fr['key'], $fr['dmName'], $fr['dmTitle'], 'https://www.linkedin.com/in/example-ict-risk', $u);
     $t2->review($fr['row'], $fr['key'], 'verify', null, $u);
     eq('In lemlist', $t2->approve($fr['row'], $fr['key'], $u)['trigger']);
     eq(1, count(array_filter($mock->calls, fn ($c) => $c[0] === 'POST')), 'no second push');
@@ -228,7 +282,7 @@ test('trigger signals approve: Verified + LinkedIn needed; no campaign or LEMLIS
     $t2->review($pc['row'], $pc['key'], 'verify', null, $u);
     throws(fn () => $t2->approve($pc['row'], $pc['key'], $u), ValidationError::class, 'LinkedIn');
     // no campaign for the type: Approved, nothing sent
-    $t2->saveLinkedIn($pc['row'], $pc['key'], 'https://www.linkedin.com/in/ari', $u);
+    $t2->saveDecisionMaker($pc['row'], $pc['key'], $pc['dmName'], $pc['dmTitle'], 'https://www.linkedin.com/in/ari', $u);
     $r3 = $t2->approve($pc['row'], $pc['key'], $u);
     eq('Approved', $r3['trigger']);
     ok(str_contains($r3['message'], 'No lemlist campaign is set for "Expansion/new office"'));
@@ -238,9 +292,11 @@ test('trigger signals approve: Verified + LinkedIn needed; no campaign or LEMLIS
     throws(fn () => $t2->saveSettings(['Funding' => 'cam_gone0001'], ['cam_it000001'], 'x'), ValidationError::class, 'not in lemlist');
 });
 
-test('trigger signals guard: only N, P:R, P:S, A:S rows and the A1:S1 header of "Trigger signals"; the tab is the only one the app creates; lemlist add-lead rules', function () {
+test('trigger signals guard: only L:N, N, P:R, P:S, A:S rows and the A1:S1 header of "Trigger signals"; the tab is the only one the app creates; lemlist add-lead rules', function () {
     eq(5, Guard::assert('values', Sheet::TRIGGERS, 'A5:S5'));
     Guard::assert('values', Sheet::TRIGGERS, 'N7');
+    Guard::assert('values', Sheet::TRIGGERS, 'L7:N7');
+    throws(fn () => Guard::assert('values', Sheet::TRIGGERS, 'L7:O7'), ForbiddenWriteError::class);
     Guard::assert('values', Sheet::TRIGGERS, 'P7:R7');
     Guard::assert('values', Sheet::TRIGGERS, 'P7:S7');
     Guard::assert('header', Sheet::TRIGGERS, 'A1:S1');
@@ -264,19 +320,25 @@ test('trigger signals guard: only N, P:R, P:S, A:S rows and the A1:S1 header of 
     throws(fn () => LemlistGuard::assert('DELETE', '/campaigns/cam_it000001/leads', []), ForbiddenWriteError::class);
 });
 
-test('trigger signals: BD sub-tab with a New count, routes, the screen (filters, Copy, Hot, Act by) and the Health row', function () {
-    eq(['signals', 'verified', 'hr', 'triggers'], Nav::TOPS['bd'][1]);
+test('trigger signals: BD sub-tabs Trigger signals + Verified triggers with their counts, routes, the screen (filters, Copy, Hot, Act by) and the Health row', function () {
+    eq(['signals', 'verified', 'hr', 'triggers', 'vtriggers'], Nav::TOPS['bd'][1]);
     eq(['bd', '/bd/triggers', 'Trigger signals'], Nav::PAGES['triggers']);
+    eq(['bd', '/bd/verified-triggers', 'Verified triggers'], Nav::PAGES['vtriggers']);
+    eq('vtriggers', Nav::pageFor('/bd/verified-triggers'));
     $app = (string) file_get_contents(__DIR__ . '/../private/src/App.php');
-    foreach (["'triggers' =>", "'triggers/count' =>", "'triggers/import-bulk' =>", "'triggers/review' =>", "'triggers/linkedin' =>", "'triggers/approve' =>", "'triggers/settings' =>",
-        "\$p === 'triggers' ? ' <span class=\"sd-sub-count\""] as $s) ok(str_contains($app, $s), $s);
+    foreach (["'triggers', 'vtriggers' =>", "'triggers/count' => \$this->triggers()->badgeCounts()", "'triggers/import-bulk' =>", "'triggers/review' =>", "'triggers/decision-maker' =>", "'triggers/approve' =>", "'triggers/settings' =>",
+        "\$p === 'triggers' || \$p === 'vtriggers' ? ' <span class=\"sd-sub-count\""] as $s) ok(str_contains($app, $s), $s);
+    ok(!str_contains($app, "'triggers/linkedin'"), 'the old N-only route is gone');
     ok(str_contains($app, "Confirm the approval first."), 'approve needs the UI confirm');
     $js = (string) file_get_contents(__DIR__ . '/../public/assets/app.js');
-    ok(preg_match('~function triggersPage\(\) \{.*?\n  \}\n~s', $js, $m) === 1);
-    foreach (['"🔥 Hot"', '"Copy"', '"Act by "', '"Trigger type"', '"Relevance"', '"Status"', '"Search company…"', '"Reject…"', '"✓ Approve decision maker"', 'confirmDialog(', '/api/triggers/import-bulk'] as $s) {
+    ok(preg_match('~function triggersPage\(mode\) \{.*?\n  \}\n~s', $js, $m) === 1);
+    foreach (['"🔥 Hot"', '"Copy"', '"Act by "', '"Trigger type"', '"Relevance"', '"Search company…"', '"Reject…"', '"✓ Approve decision maker"', 'confirmDialog(', '/api/triggers/import-bulk',
+        '"Moved to Verified triggers"', '"Moved back to Trigger signals"', '"Show rejected ("', '"↩ Back to New"', 'action: "unverify"', '"decision-maker"',
+        '["pending", "Waiting + Ready to approve"]', '["waiting", "Waiting for decision maker"]', '["ready", "Ready to approve"]', '["approved", "Approved"]', '["all", "All"]',
+        'if (t.dmLinkedin) acts.appendChild(act("✓ Approve decision maker"', 'tools.appendChild(V ? settings : add);'] as $s) {
         ok(str_contains($m[0], $s), "screen: $s");
     }
-    ok(str_contains($js, 'else if (page === "triggers") triggersPage();') && str_contains($js, 'refreshTriggerCount();'));
+    ok(str_contains($js, 'else if (page === "triggers") triggersPage("new");') && str_contains($js, 'else if (page === "vtriggers") triggersPage("verified");') && str_contains($js, 'refreshTriggerCount();'));
     // Health
     [$b, $t] = t_trig();
     $row = Health::triggerChecks(['STORAGE_DIR' => tmpdir()], $t)[0];

@@ -39,10 +39,11 @@ test('Top bar: one row with the 5 top tabs, Calls and Inbox badges, the live sta
     ok(!str_contains($bd, 'sd-o-body') && str_contains($bd, 'max-w-3xl'), 'other pages keep their layout');
     ok(str_contains($bd, 'aria-current="true" class="sd-top-tab sd-top-tab-strong sd-top-tab-on" data-top="bd">Business Development'), 'active top tab');
     preg_match_all('#<a href="([^"]+)" class="(sd-sub-tab[^"]*)"[^>]*data-sub="([a-z]+)">([^<]+)#', $bd, $s);
-    eq(['/bd/signals', '/bd/verified', '/bd/hr', '/bd/triggers'], $s[1]);
-    eq(['Signals', 'Verified', 'HR signals', 'Trigger signals'], array_map('trim', $s[4]));
-    eq(['sd-sub-tab', 'sd-sub-tab sd-sub-tab-on', 'sd-sub-tab', 'sd-sub-tab'], $s[2], 'active sub-tab highlighted');
+    eq(['/bd/signals', '/bd/verified', '/bd/hr', '/bd/triggers', '/bd/verified-triggers'], $s[1]);
+    eq(['Signals', 'Verified', 'HR signals', 'Trigger signals', 'Verified triggers'], array_map('trim', $s[4]));
+    eq(['sd-sub-tab', 'sd-sub-tab sd-sub-tab-on', 'sd-sub-tab', 'sd-sub-tab', 'sd-sub-tab'], $s[2], 'active sub-tab highlighted');
     ok(str_contains($bd, 'data-sub="triggers">Trigger signals <span class="sd-sub-count" data-count="triggers"></span>'), 'Trigger signals: New count (filled by app.js)');
+    ok(str_contains($bd, 'data-sub="vtriggers">Verified triggers <span class="sd-sub-count" data-count="vtriggers"></span>'), 'Verified triggers: waiting-for-decision-maker count');
     ok(str_contains($bd, 'class="sd-sub-tab sd-sub-tab-on" aria-current="page" data-sub="verified">'));
     ok(str_contains($bd, '<nav class="sd-sub" aria-label="Business Development">') && str_contains($bd, '<title>Verified · Business Development · Signal Desk</title>'));
     $calls = Views::shell('manual', ['email' => 'a@x.test', 'name' => 'A'], t_design_config($dir));

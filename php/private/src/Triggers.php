@@ -290,29 +290,52 @@ final class TriggerSignals
                 'reviewedBy' => self::cellText($c[self::C_BY] ?? null), 'reviewedAt' => self::stamp($c[self::C_AT] ?? null),
                 'notes' => self::cellText($c[self::C_NOTES] ?? null), 'hot' => $hot,
             ];
+            $items[count($items) - 1]['stage'] = self::stage($items[count($items) - 1]['status'], $li);
         }
         usort($items, fn ($a, $b) => $a['dateFound'] === $b['dateFound'] ? $b['row'] <=> $a['row'] : strcmp((string) $b['dateFound'], (string) $a['dateFound']));
         $counts = array_fill_keys(self::STATUSES, 0);
         foreach ($items as $i) if (isset($counts[$i['status']])) $counts[$i['status']]++;
+        $stages = array_fill_keys(['new', 'waiting', 'ready', 'approved', 'rejected'], 0);
+        foreach ($items as $i) $stages[$i['stage']]++;
         $settings = $this->settings();
-        return ['tab' => $tab, 'warnings' => $warnings, 'items' => $items, 'counts' => $counts, 'duplicates' => $dupes, 'today' => $today,
+        return ['tab' => $tab, 'warnings' => $warnings, 'items' => $items, 'counts' => $counts, 'stages' => $stages, 'duplicates' => $dupes, 'today' => $today,
             'types' => self::TYPES, 'statuses' => self::STATUSES, 'relevance' => self::RELEVANCE, 'settings' => $settings,
             'writesOn' => $this->writesOn(), 'lemlist' => $this->lemlist !== null, 'sweep' => $this->sweep($items)];
     }
 
-    /** Count for the sub-tab badge: triggers with status New (cached read). */
-    public function newCount(): int
+    /**
+     * Where a trigger shows: "Trigger signals" = new (and rejected behind "Show rejected"); "Verified triggers" = waiting
+     * (Verified, no decision maker LinkedIn yet), ready (Verified with one) and approved (Approved / In lemlist).
+     */
+    public static function stage(string $status, string $dmLinkedin): string
+    {
+        return match ($status) {
+            'Verified' => trim($dmLinkedin) === '' ? 'waiting' : 'ready',
+            'Approved', 'In lemlist' => 'approved',
+            'Rejected' => 'rejected',
+            default => 'new',
+        };
+    }
+
+    /** Sub-tab badges (cached read): New triggers, and Verified triggers still waiting for a decision maker. */
+    public function badgeCounts(): array
     {
         $rows = $this->read() ?? [];
         $seen = [];
-        $n = 0;
+        $n = ['new' => 0, 'waiting' => 0];
         foreach (self::dataRows($rows) as $r) {
             $k = self::rowKey($r['cells']);
             if (isset($seen[$k])) continue;
             $seen[$k] = true;
-            if (self::status($r['cells'][self::C_STATUS] ?? null) === 'New') $n++;
+            $s = self::stage(self::status($r['cells'][self::C_STATUS] ?? null), self::cellText($r['cells'][self::C_DMLI] ?? null));
+            if (isset($n[$s])) $n[$s]++;
         }
         return $n;
+    }
+
+    public function newCount(): int
+    {
+        return $this->badgeCounts()['new'];
     }
 
     /** Last sweep (Health page): the newest "Date found" on the tab and how many triggers carry it, plus the last import. */
@@ -534,23 +557,27 @@ final class TriggerSignals
         }
     }
 
-    /** Verify (New / Rejected -> Verified) or Reject with a reason (New / Verified -> Rejected; the reason goes to Notes). */
+    /**
+     * Verify (New / Rejected -> Verified), Back to New (undo a verify: Verified -> New) or Reject with a reason
+     * (New / Verified -> Rejected; the reason goes to Notes). Never once the decision maker is approved.
+     */
     public function review(mixed $row, mixed $key, string $action, mixed $reason, array $user): array
     {
         $row = self::requireRow($row);
         $key = self::requireKey($key);
-        if (!in_array($action, ['verify', 'reject'], true)) throw new ValidationError('action must be verify or reject');
+        if (!in_array($action, ['verify', 'unverify', 'reject'], true)) throw new ValidationError('action must be verify, unverify or reject');
         $reason = is_string($reason) ? trim($reason) : '';
         if ($action === 'reject' && $reason === '') throw new ValidationError('Give a reason for the reject.');
         if (mb_strlen($reason) > 300) throw new ValidationError('The reason is too long (at most 300 characters).');
         return $this->locked(function (string $sid) use ($row, $key, $action, $reason, $user) {
             $c = $this->identified($sid, $row, $key);
             $was = self::status($c[self::C_STATUS] ?? null);
-            $to = $action === 'verify' ? 'Verified' : 'Rejected';
+            $to = ['verify' => 'Verified', 'unverify' => 'New', 'reject' => 'Rejected'][$action];
             if ($was === $to) return ['status' => 'already', 'row' => $row, 'trigger' => $to];
             if (in_array($was, ['Approved', 'In lemlist'], true)) throw new ConflictError("Already $was: change it in Excel if needed.", 'ALREADY_APPROVED');
-            if ($action === 'verify') {
-                $this->setStatus($sid, $row, $key, 'Verified', $user);
+            if ($action === 'unverify' && $was !== 'Verified') throw new ConflictError("Only a Verified trigger can go back to New (this one is $was).", 'NOT_VERIFIED');
+            if ($action !== 'reject') {
+                $this->setStatus($sid, $row, $key, $to, $user);
             } else {
                 $notes = self::cellText($c[self::C_NOTES] ?? null);
                 $line = 'Rejected (' . $this->today() . '): ' . $reason;
@@ -561,11 +588,17 @@ final class TriggerSignals
         });
     }
 
-    /** Edit column N (decision maker LinkedIn) of one row ('' clears it). Not once the decision maker is approved. */
-    public function saveLinkedIn(mixed $row, mixed $key, mixed $link, array $user): array
+    /**
+     * Save the decision maker (L name, M title, N LinkedIn; '' clears a cell) of one row, like the hiring Verified tab.
+     * Not on a rejected trigger, and not once the decision maker is approved.
+     */
+    public function saveDecisionMaker(mixed $row, mixed $key, mixed $name, mixed $title, mixed $link, array $user): array
     {
         $row = self::requireRow($row);
         $key = self::requireKey($key);
+        $name = is_string($name) ? trim(preg_replace('/\s+/u', ' ', $name)) : '';
+        $title = is_string($title) ? trim(preg_replace('/\s+/u', ' ', $title)) : '';
+        if (mb_strlen($name) > 120 || mb_strlen($title) > 200) throw new ValidationError('The name or title is too long.');
         $link = is_string($link) ? trim($link) : '';
         if ($link !== '') {
             $n = LinkedIn::normalise($link);
@@ -573,17 +606,21 @@ final class TriggerSignals
             if (!str_contains($n['url'], '/in/')) throw new ValidationError('Use a linkedin.com/in/… profile link.');
             $link = $n['url'];
         }
-        return $this->locked(function (string $sid) use ($row, $key, $link, $user) {
+        return $this->locked(function (string $sid) use ($row, $key, $name, $title, $link, $user) {
             $c = $this->identified($sid, $row, $key);
             $st = self::status($c[self::C_STATUS] ?? null);
             if (in_array($st, ['Approved', 'In lemlist'], true)) throw new ConflictError("This decision maker is already $st: change it in Excel if needed.", 'ALREADY_APPROVED');
+            if ($st === 'Rejected') throw new ConflictError('This trigger is rejected: re-open it first.', 'ROW_CHANGED');
             $this->confirm($sid, $row, $key);
-            $this->wb->patchValues(Sheet::TRIGGERS, "N$row", [[$link]], $sid);
+            $this->wb->patchValues(Sheet::TRIGGERS, "L$row:N$row", [[self::protectText($name), self::protectText($title), $link]], $sid);
             $this->invalidate();
             $back = $this->wb->range(Sheet::TRIGGERS, "A$row:S$row", $sid)[0] ?? [];
-            if (self::rowKey($back) !== $key || self::cellText($back[self::C_DMLI] ?? null) !== $link) throw new UpstreamError('Saved, but the read-back did not match. Please reload and check the row.');
-            $this->audit($user, $link === '' ? 'linkedin_clear' : 'linkedin', $row, $key, 'ok');
-            return ['row' => $row, 'link' => $link];
+            if (self::rowKey($back) !== $key || self::cellText($back[self::C_DMLI] ?? null) !== $link
+                || ltrim(self::cellText($back[self::C_DMNAME] ?? null), "'") !== ltrim($name, "'") || ltrim(self::cellText($back[self::C_DMTITLE] ?? null), "'") !== ltrim($title, "'")) {
+                throw new UpstreamError('Saved, but the read-back did not match. Please reload and check the row.');
+            }
+            $this->audit($user, 'decision_maker', $row, $key, 'ok', ['linkedin' => $link !== '']);
+            return ['row' => $row, 'link' => $link, 'stage' => self::stage($st, $link)];
         });
     }
 
